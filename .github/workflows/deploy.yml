@@ -4,7 +4,7 @@
 # Pages artifact, so nothing is committed and the repository does not grow.
 #
 # Repository variables: PREVIEWS_BUCKET, PREVIEWS_AWS_ROLE (IAM role for GitHub OIDC),
-# INTAKE_APP_ID and PREVIEW_COMMENTS ('true' to comment on the pull requests).
+# INTAKE_APP_CLIENT_ID and PREVIEW_COMMENTS ('true' to comment on the pull requests).
 # Repository secret: INTAKE_APP_KEY (the GitHub App's private key).
 
 name: Deploy previews
@@ -105,7 +105,7 @@ jobs:
     - uses: actions/create-github-app-token@v3
       id: app
       with:
-        app-id: ${{ vars.INTAKE_APP_ID }}
+        client-id: ${{ vars.INTAKE_APP_CLIENT_ID }}
         private-key: ${{ secrets.INTAKE_APP_KEY }}
         owner: templateflow
         repositories: templateflow

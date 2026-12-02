@@ -92,11 +92,13 @@ and allowed to manage the bucket's objects only:
   this workflow) and Pull requests: read and write (to comment).
 - **This repository:**
   - variables `PREVIEWS_BUCKET` (`templateflow-previews`), `PREVIEWS_AWS_ROLE` (the role's
-    ARN), `INTAKE_APP_ID`, and `PREVIEW_COMMENTS` (`true` once comments should be posted);
+    ARN), `INTAKE_APP_CLIENT_ID` (the App's Client ID), and `PREVIEW_COMMENTS` (`true` once
+    comments should be posted);
   - secret `INTAKE_APP_KEY`;
   - Pages source "GitHub Actions".
-- **templateflow/templateflow:** variable `INTAKE_APP_ID` and secret `INTAKE_APP_KEY`, for
-  its `intake-preview.yml`.
+- **templateflow/templateflow:** variable `INTAKE_APP_CLIENT_ID` and secret `INTAKE_APP_KEY`,
+  for its `intake-preview.yml` (or define both once at the organization level, for these two
+  repositories).
 
 ## Local runs
 
