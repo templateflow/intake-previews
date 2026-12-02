@@ -1742,7 +1742,7 @@ requires-dist = [
     { name = "boto3", specifier = ">=1.35" },
     { name = "mkdocs-material", specifier = ">=9.5" },
     { name = "templateflow-gallery", extras = ["render"], git = "https://github.com/templateflow/gallery?rev=v0.5.2" },
-    { name = "tfmanager", git = "https://github.com/templateflow/python-manager.git?rev=26.0.0rc1" },
+    { name = "tfmanager", git = "https://github.com/templateflow/python-manager.git?rev=26.0.0rc2" },
 ]
 
 [package.metadata.requires-dev]
@@ -1753,8 +1753,8 @@ dev = [
 
 [[package]]
 name = "tfmanager"
-version = "26.0.0rc1"
-source = { git = "https://github.com/templateflow/python-manager.git?rev=26.0.0rc1#74efd92a0550316df739b6a4733abda1f0f38ee0" }
+version = "26.0.0rc2"
+source = { git = "https://github.com/templateflow/python-manager.git?rev=26.0.0rc2#e4b0b9c33206d024eb687691ccf3e84ed3315aa1" }
 dependencies = [
     { name = "click" },
     { name = "jsonschema" },
