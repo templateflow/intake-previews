@@ -153,12 +153,30 @@ def test_keys_without_checksum_or_urls(tmp_path):
         download(['https://good.example.org/a'], KEY, tmp_path / 'x', 10)
 
 
-def test_server_errors_are_retried_once(server, tmp_path, monkeypatch):
+def test_server_errors_are_retried(server, tmp_path, monkeypatch):
     routes, connected = server
-    monkeypatch.setattr(fetch, 'RETRY_AFTER', 0)
-    routes[('good.example.org', '/a')] = [FakeResponse(500), FakeResponse(200, CONTENT)]
+    monkeypatch.setattr(fetch, 'RETRY_DELAYS', (0, 0, 0))
+    routes[('good.example.org', '/a')] = [
+        FakeResponse(500),
+        FakeResponse(502),
+        FakeResponse(429),
+        FakeResponse(200, CONTENT),
+    ]
     assert download(['https://good.example.org/a'], KEY, tmp_path / 'x.nii.gz', 10**6)
-    assert len(connected) == 2
+    assert len(connected) == 4
+
+
+def test_failing_hosts_are_given_up_for_the_run(server, tmp_path, monkeypatch):
+    routes, connected = server
+    monkeypatch.setattr(fetch, 'RETRY_DELAYS', (0, 0, 0))
+    monkeypatch.setattr(fetch, 'GIVE_UP_AFTER', 3)
+    routes[('good.example.org', '/a')] = [FakeResponse(500) for _ in range(10)]
+    with pytest.raises(FetchError, match='HTTP 500'):
+        download(['https://good.example.org/a'], KEY, tmp_path / 'x', 10**6)
+    assert len(connected) == 3  # three failures in a row: the host is given up
+    with pytest.raises(FetchError, match='kept failing: skipped in this run'):
+        download(['https://good.example.org/a'], KEY, tmp_path / 'x', 10**6)
+    assert len(connected) == 3  # not contacted again
 
 
 def test_failed_guesses_are_not_reported(server, tmp_path):

@@ -10,7 +10,7 @@ Submissions are untrusted: nothing from them is executed, symlinks are never fol
 downloads only go to public https hosts, and every file must match its checksum.
 """
 
-__version__ = '0.1.0'
+__version__ = '0.2.0'
 
 SUPERDATASET = 'templateflow/templateflow'
 SITE_URL = 'https://www.templateflow.org/intake-previews'

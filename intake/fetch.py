@@ -45,8 +45,16 @@ class _Transient(FetchError):
     """A server error or rate limit: worth one more try after a pause."""
 
 
-#: Seconds to wait before retrying after a server error or rate limit
-RETRY_AFTER = 10
+#: Seconds to wait before each retry after a server error, a rate limit or a network error
+RETRY_DELAYS = (10, 30, 90)
+#: After this many failures in a row, a host is skipped for the rest of the run
+GIVE_UP_AFTER = 8
+_STREAK: dict[str, int] = {}
+
+
+def reset_hosts() -> None:
+    """Forget the hosts given up on (e.g. between runs, or in tests)."""
+    _STREAK.clear()
 
 
 def key_checksum(key: str) -> tuple[str, str, int | None] | None:
@@ -188,21 +196,29 @@ def download(
     reasons = []
     for url in urls:
         before = len(reasons)
-        for attempt in range(2):
+        host = urllib.parse.urlsplit(url).hostname or ''
+        if _STREAK.get(host, 0) >= GIVE_UP_AFTER:
+            reasons.append(f'{host} kept failing: skipped in this run')
+            continue
+        for attempt in range(len(RETRY_DELAYS) + 1):
             try:
                 _download_one(url, dest, algo, digest, size, size or max_bytes, timeout)
+                _STREAK[host] = 0
                 return url
             except _Transient as error:
-                if attempt:
-                    reasons.append(str(error))
-                else:
-                    time.sleep(RETRY_AFTER)
+                reason = str(error)
             except FetchError as error:
                 reasons.append(str(error))
                 break
             except (OSError, http.client.HTTPException) as error:
-                if attempt:
-                    reasons.append(f'{urllib.parse.urlsplit(url).hostname}: {error}')
+                reason = f'{host}: {error}'
+            # A server error, rate limit or network failure: wait and retry, unless the host
+            # keeps failing (then the run moves on, and the next run retries)
+            _STREAK[host] = _STREAK.get(host, 0) + 1
+            if attempt == len(RETRY_DELAYS) or _STREAK[host] >= GIVE_UP_AFTER:
+                reasons.append(reason)
+                break
+            time.sleep(RETRY_DELAYS[attempt])
         dest.with_name(dest.name + '.part').unlink(missing_ok=True)
         if url in guesses:
             del reasons[before:]

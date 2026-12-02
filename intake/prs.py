@@ -33,6 +33,7 @@ class Submission:
     repo: str  # https://github.com/<user>/tpl-<ID>
     branch: str | None = None
     commit: str | None = None
+    annex: str | None = None  # head of the git-annex branch (where data locations are recorded)
     problem: str | None = None  # why it cannot be previewed at all
 
     @property
@@ -88,13 +89,22 @@ def _read_toml(pr: dict, name: str) -> str:
     return base64.b64decode(item['content']).decode('utf-8')
 
 
-def _dataset_head(user: str, template: str) -> tuple[str, str]:
+def _dataset_head(user: str, template: str) -> tuple[str, str, str | None]:
+    """Default branch, its head, and the head of the git-annex branch (if any).
+
+    Moving the data (e.g. to GIN) changes only the git-annex branch: both heads identify
+    what a preview was built from.
+    """
     info = api(f'repos/{user}/{template}')
     branch = info['default_branch']
     commit = api(f'repos/{user}/{template}/commits/{branch}')['sha']
     if not _SHA.match(commit):
         raise ValueError(f'unexpected commit {commit!r}')
-    return branch, commit
+    try:
+        annex = api(f'repos/{user}/{template}/branches/git-annex')['commit']['sha']
+    except Exception:  # noqa: BLE001 (no git-annex branch: nothing annexed)
+        annex = None
+    return branch, commit, annex if annex and _SHA.match(annex) else None
 
 
 def open_submissions(only: set[int] | None = None) -> list[Submission]:
@@ -123,7 +133,7 @@ def open_submissions(only: set[int] | None = None) -> list[Submission]:
         try:
             sub.user = parse_intake_toml(_read_toml(pr, name))
             sub.repo = f'https://github.com/{sub.user}/{template}'
-            sub.branch, sub.commit = _dataset_head(sub.user, template)
+            sub.branch, sub.commit, sub.annex = _dataset_head(sub.user, template)
         except Exception as error:  # noqa: BLE001 (reported on the PR, never fatal)
             LOGGER.warning('PR #%d: %s', number, error)
             sub.problem = f'Could not find the dataset: {error}'

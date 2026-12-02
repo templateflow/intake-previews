@@ -27,6 +27,7 @@ MAX_FILE = 2 * 1000**3
 MAX_TEMPLATE = 5 * 1000**3
 #: Thumbnails are not rendered from images larger than this once decompressed
 MAX_THUMB_SOURCE = 1000**3
+NOT_NEEDED = 'not needed by the viewer'
 
 
 def _sha256(path: Path) -> str:
@@ -70,7 +71,7 @@ def publish_template(
     budget = max_template
     for rel, key in sorted(annexed.items()):
         if not content_type(rel):
-            problems[rel] = 'not needed by the viewer'
+            problems[rel] = NOT_NEEDED
             continue
         size = annex_key_size(key) or 0
         if size > budget:
@@ -133,7 +134,7 @@ def _comment(
         source = f'{sub.user}/{sub.template}@{(sub.commit or "")[:7]}'
         built = f'Built from {code(source)}: {len(available)} files in the preview.'
         lines += [f'**{site_url}/templates/{sub.id}/**', '', built]
-        fetch = {rel: why for rel, why in problems.items() if why != 'not needed by the viewer'}
+        fetch = {rel: why for rel, why in problems.items() if why != NOT_NEEDED}
         if fetch:
             lines += ['', 'Not in the preview:', '']
             lines += [f'- {code(rel)}: {code(why)}' for rel, why in sorted(fetch.items())[:50]]
@@ -197,16 +198,45 @@ def plan(site_url: str = SITE_URL, force: bool = False) -> dict:
     manifest = {
         'collector': __version__,
         'gallery': tfgallery.__version__,
-        'templates': {s.template: {'pr': s.pr, 'commit': s.commit} for s in subs},
+        'templates': {s.template: _identity(s) for s in subs},
     }
     deployed = _deployed_manifest(site_url)
-    changed = force or deployed != manifest
+    changed = force or not _same_build(deployed, manifest) or bool(_retries(deployed, manifest))
     return {
         'changed': changed,
         'manifest': manifest,
         'deployed': deployed,
         'subs': subs,
         'summary': plan_summary(subs, deployed, manifest, changed),
+    }
+
+
+def _identity(sub: Submission) -> dict:
+    """What a preview is built from: the pull request and the dataset's two branch heads."""
+    return {'pr': sub.pr, 'commit': sub.commit, 'annex': sub.annex}
+
+
+def _same_build(deployed: dict | None, manifest: dict) -> bool:
+    """Whether the deployed site was built from the same submissions and versions."""
+    if not deployed:
+        return False
+    if any(deployed.get(k) != manifest[k] for k in ('collector', 'gallery')):
+        return False
+    before = deployed.get('templates', {})
+    keys = ('pr', 'commit', 'annex')
+    return set(before) == set(manifest['templates']) and all(
+        {k: before[t].get(k) for k in keys} == {k: ident.get(k) for k in keys}
+        for t, ident in manifest['templates'].items()
+    )
+
+
+def _retries(deployed: dict | None, manifest: dict) -> dict[str, int]:
+    """Open submissions whose deployed preview misses files (downloads to retry)."""
+    before = (deployed or {}).get('templates', {})
+    return {
+        t: before[t]['missing']
+        for t in manifest['templates']
+        if isinstance(before.get(t, {}).get('missing'), int) and before[t]['missing'] > 0
     }
 
 
@@ -221,15 +251,20 @@ def plan_summary(
             [*lines, 'Nothing changed since the deployed site: nothing to upload.', '']
         )
     lines += ['| Template | Pull request | Dataset | Change |', '|---|---|---|---|']
+    retries = _retries(deployed, manifest)
     for sub in subs:
-        old = before.get(sub.template, {}).get('commit')
+        old = before.get(sub.template, {})
         commit = (sub.commit or '')[:7]
         if sub.problem:
             change = 'cannot be previewed (see the run log)'
-        elif not old:
+        elif not old.get('commit'):
             change = 'new'
-        elif old != sub.commit:
-            change = f'updated (was {old[:7]})'
+        elif old['commit'] != sub.commit:
+            change = f'updated (was {old["commit"][:7]})'
+        elif old.get('annex') != sub.annex:
+            change = 'data locations updated (git-annex branch)'
+        elif sub.template in retries:
+            change = f'retry {retries[sub.template]} files that could not be downloaded'
         else:
             change = 'unchanged'
         dataset = f'`{sub.user}/{sub.template}@{commit}`' if sub.user else '-'
@@ -280,7 +315,7 @@ def build(
 
     current = plan(site_url, force)
     subs, manifest, deployed = current['subs'], current['manifest'], current['deployed']
-    if approved is not None and approved.get('templates') != manifest['templates']:
+    if approved is not None and not _same_build(approved, manifest):
         raise PlanChanged(
             'The submissions changed after the plan was approved: nothing was uploaded. '
             'Run the workflow again to review the new plan.'
@@ -322,9 +357,16 @@ def build(
             'commit': sub.commit,
             'problems': problems,
         }
-        if force or previous.get(sub.template, {}).get('commit') != sub.commit:
+        missing = sum(1 for why in problems.values() if why != NOT_NEEDED)
+        before = previous.get(sub.template, {})
+        if (
+            force
+            or {**before, 'missing': None} != {**_identity(sub), 'missing': None}
+            or (before.get('missing') != missing)
+        ):
             comments.append({'pr': sub.pr, 'body': _comment(sub, files, problems, site_url)})
-        manifest['templates'][sub.template] = {'pr': sub.pr, 'commit': sub.commit}
+        # Files that could not be downloaded are retried by the next runs
+        manifest['templates'][sub.template] = {**_identity(sub), 'missing': missing}
 
     # Previews of pull requests that were closed or merged
     for template in store.templates():

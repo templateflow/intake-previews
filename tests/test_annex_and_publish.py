@@ -208,3 +208,38 @@ def test_plan_summary_and_approval(monkeypatch, tmp_path):
     result = build.plan('https://site')
     assert not result['changed']
     assert 'nothing to upload' in result['summary']
+
+
+def test_plan_retries_incomplete_previews_and_follows_the_annex_branch(monkeypatch):
+    sub = Submission(
+        'tpl-Sub',
+        7,
+        'https://github.com/templateflow/templateflow/pull/7',
+        't',
+        'a',
+        'someone',
+        'https://github.com/someone/tpl-Sub',
+        'main',
+        'c' * 40,
+        annex='a' * 40,
+    )
+    monkeypatch.setattr(build, 'open_submissions', lambda: [sub])
+    versions = {'collector': build.__version__, 'gallery': build.tfgallery.__version__}
+    same = {'pr': 7, 'commit': 'c' * 40, 'annex': 'a' * 40}
+
+    # Complete and unchanged: nothing to do
+    deployed = {**versions, 'templates': {'tpl-Sub': {**same, 'missing': 0}}}
+    monkeypatch.setattr(build, '_deployed_manifest', lambda url: deployed)
+    assert not build.plan('https://site')['changed']
+
+    # Files could not be downloaded last time: retried
+    deployed['templates']['tpl-Sub']['missing'] = 24
+    result = build.plan('https://site')
+    assert result['changed']
+    assert 'retry 24 files that could not be downloaded' in result['summary']
+
+    # Data moved (e.g. to GIN): only the git-annex branch changed
+    deployed['templates']['tpl-Sub'] = {**same, 'annex': 'b' * 40, 'missing': 0}
+    result = build.plan('https://site')
+    assert result['changed']
+    assert 'data locations updated (git-annex branch)' in result['summary']

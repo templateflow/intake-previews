@@ -13,6 +13,8 @@ import logging
 import os
 import re
 import subprocess
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -210,16 +212,33 @@ def annexed_files(dest: Path, template: str) -> dict[str, str]:
     return found
 
 
+#: Seconds to wait before each retry of an OSF API request
+OSF_RETRY_DELAYS = (10, 30, 90)
+
+
+def _get_json(url: str) -> dict:
+    """GET a JSON document, retrying server errors, rate limits and network failures."""
+    request = urllib.request.Request(url, headers={'User-Agent': 'templateflow-intake-previews'})  # noqa: S310 (api.osf.io only)
+    for attempt in range(len(OSF_RETRY_DELAYS) + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code != 429 and error.code < 500 or attempt == len(OSF_RETRY_DELAYS):
+                raise
+        except OSError:
+            if attempt == len(OSF_RETRY_DELAYS):
+                raise
+        time.sleep(OSF_RETRY_DELAYS[attempt])
+    raise AssertionError('unreachable')
+
+
 def osf_files(node: str) -> dict[str, str]:
     """``{file name: download URL}`` of a public OSF node's storage (names are annex keys)."""
     url = f'https://api.osf.io/v2/nodes/{node}/files/osfstorage/?page%5Bsize%5D=100'
     found = {}
     while url:
-        request = urllib.request.Request(
-            url, headers={'User-Agent': 'templateflow-intake-previews'}
-        )
-        with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310
-            page = json.load(response)
+        page = _get_json(url)
         for item in page.get('data', []):
             attrs = item.get('attributes', {})
             link = item.get('links', {}).get('download')
