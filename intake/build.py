@@ -16,7 +16,7 @@ import tfgallery
 from tfgallery.index import build_index
 from tfgallery.sources import DatasetSource, annex_key_size, valid_path
 
-from . import MARKER, SITE_URL, __version__
+from . import MARKER, PREVIEWS_BUCKET, SITE_URL, __version__
 from .annex import annexed_files, clone, read_annex_branch, resolve_urls
 from .fetch import FetchError, download
 from .prs import Submission, open_submissions
@@ -187,6 +187,76 @@ def _thumbnail_sources(index: dict, store: Store, root: Path) -> None:
                 dest.unlink(missing_ok=True)
 
 
+def plan(site_url: str = SITE_URL, force: bool = False) -> dict:
+    """What a build would do: the open submissions, compared with the deployed site.
+
+    Returns ``{'changed', 'manifest', 'deployed', 'subs', 'summary'}``; ``summary`` is the
+    Markdown a reviewer reads before approving the upload.
+    """
+    subs = open_submissions()
+    manifest = {
+        'collector': __version__,
+        'gallery': tfgallery.__version__,
+        'templates': {s.template: {'pr': s.pr, 'commit': s.commit} for s in subs},
+    }
+    deployed = _deployed_manifest(site_url)
+    changed = force or deployed != manifest
+    return {
+        'changed': changed,
+        'manifest': manifest,
+        'deployed': deployed,
+        'subs': subs,
+        'summary': plan_summary(subs, deployed, manifest, changed),
+    }
+
+
+def plan_summary(
+    subs: list[Submission], deployed: dict | None, manifest: dict, changed: bool
+) -> str:
+    """The plan in Markdown (only validated identifiers, logins and commits appear in it)."""
+    before = (deployed or {}).get('templates', {})
+    lines = ['## Intake previews: plan', '']
+    if not changed:
+        return '\n'.join(
+            [*lines, 'Nothing changed since the deployed site: nothing to upload.', '']
+        )
+    lines += ['| Template | Pull request | Dataset | Change |', '|---|---|---|---|']
+    for sub in subs:
+        old = before.get(sub.template, {}).get('commit')
+        commit = (sub.commit or '')[:7]
+        if sub.problem:
+            change = 'cannot be previewed (see the run log)'
+        elif not old:
+            change = 'new'
+        elif old != sub.commit:
+            change = f'updated (was {old[:7]})'
+        else:
+            change = 'unchanged'
+        dataset = f'`{sub.user}/{sub.template}@{commit}`' if sub.user else '-'
+        lines.append(f'| `{sub.template}` | [#{sub.pr}]({sub.pr_url}) | {dataset} | {change} |')
+    gone = sorted(set(before) - set(manifest['templates']))
+    if gone:
+        lines += [
+            '',
+            'Pull requests closed or merged (their preview data are deleted): '
+            + ', '.join(f'`{t}`' for t in gone),
+        ]
+    versions = ('collector', 'gallery')
+    if any((deployed or {}).get(k) != manifest[k] for k in versions):
+        rebuilt = f'Collector {manifest["collector"]}, gallery {manifest["gallery"]}'
+        lines += ['', f'{rebuilt}: every preview is rebuilt.']
+    approve = (
+        'Approving the `previews-upload` deployment uploads the data of these submissions to '
+        f'`s3://{PREVIEWS_BUCKET}` (and nowhere else) and redeploys the site.'
+    )
+    lines += ['', approve, '']
+    return '\n'.join(lines)
+
+
+class PlanChanged(RuntimeError):
+    """The submissions changed between the approved plan and the upload."""
+
+
 def build(
     site: Path,
     work: Path,
@@ -197,20 +267,25 @@ def build(
     site_url: str = SITE_URL,
     max_file: int = MAX_FILE,
     max_template: int = MAX_TEMPLATE,
+    approved: dict | None = None,
 ) -> dict:
-    """Build the site into ``site``. Returns ``{'changed': bool, 'comments': [...]}``."""
+    """Build the site into ``site``. Returns ``{'changed': bool, 'comments': [...]}``.
+
+    With ``approved`` (the manifest of the plan a reviewer approved), the build refuses to
+    run if the submissions changed since: nothing is uploaded that was not reviewed.
+    """
     from mkdocs.commands.build import build as mkdocs_build
     from mkdocs.config import load_config
     from tfgallery.thumbs import render_thumbnails
 
-    subs = open_submissions()
-    manifest = {
-        'collector': __version__,
-        'gallery': tfgallery.__version__,
-        'templates': {s.template: {'pr': s.pr, 'commit': s.commit} for s in subs},
-    }
-    deployed = _deployed_manifest(site_url)
-    if not force and deployed == manifest:
+    current = plan(site_url, force)
+    subs, manifest, deployed = current['subs'], current['manifest'], current['deployed']
+    if approved is not None and approved.get('templates') != manifest['templates']:
+        raise PlanChanged(
+            'The submissions changed after the plan was approved: nothing was uploaded. '
+            'Run the workflow again to review the new plan.'
+        )
+    if not current['changed']:
         LOGGER.warning('Nothing changed since the deployed site')
         return {'changed': False, 'comments': []}
 

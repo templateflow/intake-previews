@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 from pathlib import Path
 from typing import Protocol
+
+from . import PREVIEWS_BUCKET
 
 LOGGER = logging.getLogger('intake')
 MANIFEST = '_manifest.json'
@@ -110,10 +113,40 @@ class DirStore:
         return True
 
 
+_TEMPLATE = re.compile(r'^tpl-[A-Za-z0-9]+$')
+
+
+def object_key(template: str, rel: str = '') -> str:
+    """``tpl-<ID>/<rel>``, refusing anything that could escape a template's folder.
+
+    >>> object_key('tpl-Foo', 'cohort-1/x.nii.gz')
+    'tpl-Foo/cohort-1/x.nii.gz'
+    >>> object_key('../templateflow', 'x')
+    Traceback (most recent call last):
+    ...
+    ValueError: refusing to write outside a template folder: '../templateflow'
+    """
+    if not _TEMPLATE.match(template):
+        raise ValueError(f'refusing to write outside a template folder: {template!r}')
+    parts = rel.split('/') if rel else []
+    if any(part in ('', '.', '..') for part in parts) or rel.startswith('/'):
+        raise ValueError(f'refusing an unsafe path: {rel!r}')
+    return f'{template}/{rel}'
+
+
 class S3Store:
-    """The previews bucket (credentials from the environment, e.g. GitHub OIDC)."""
+    """The previews bucket, and only it.
+
+    The credentials available to the workflow may also reach other buckets (e.g. the
+    TemplateFlow Archive's): the store refuses any bucket but ``PREVIEWS_BUCKET``, and any
+    key outside a ``tpl-<ID>/`` folder.
+    """
 
     def __init__(self, bucket: str, client=None):
+        if bucket != PREVIEWS_BUCKET:
+            raise ValueError(
+                f'refusing to write to {bucket!r}: only {PREVIEWS_BUCKET!r} is allowed'
+            )
         if client is None:
             import boto3
 
@@ -123,7 +156,9 @@ class S3Store:
 
     def read_manifest(self, template: str) -> dict[str, str]:
         try:
-            body = self.client.get_object(Bucket=self.bucket, Key=f'{template}/{MANIFEST}')['Body']
+            body = self.client.get_object(Bucket=self.bucket, Key=object_key(template, MANIFEST))[
+                'Body'
+            ]
             return json.loads(body.read())
         except Exception:  # noqa: BLE001 (missing or unreadable: upload everything again)
             return {}
@@ -132,7 +167,7 @@ class S3Store:
         self.client.upload_file(
             str(source),
             self.bucket,
-            f'{template}/{rel}',
+            object_key(template, rel),
             ExtraArgs={
                 'ContentType': content_type(rel),
                 'ContentDisposition': 'attachment',
@@ -142,7 +177,7 @@ class S3Store:
         )
 
     def delete(self, template: str, rels: list[str]) -> None:
-        keys = [{'Key': f'{template}/{rel}'} for rel in rels]
+        keys = [{'Key': object_key(template, rel)} for rel in rels]
         for start in range(0, len(keys), 1000):
             self.client.delete_objects(
                 Bucket=self.bucket, Delete={'Objects': keys[start : start + 1000]}
@@ -151,7 +186,7 @@ class S3Store:
     def write_manifest(self, template: str, manifest: dict[str, str]) -> None:
         self.client.put_object(
             Bucket=self.bucket,
-            Key=f'{template}/{MANIFEST}',
+            Key=object_key(template, MANIFEST),
             Body=json.dumps(manifest, indent=1, sort_keys=True).encode(),
             ContentType='application/json',
             CacheControl='no-cache',
@@ -167,14 +202,14 @@ class S3Store:
     def copy_to(self, template: str, rel: str, dest: Path) -> bool:
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
-            self.client.download_file(self.bucket, f'{template}/{rel}', str(dest))
+            self.client.download_file(self.bucket, object_key(template, rel), str(dest))
         except Exception:  # noqa: BLE001 (no thumbnail then)
             return False
         return True
 
     def drop(self, template: str) -> None:
         paginator = self.client.get_paginator('list_objects_v2')
-        for page in paginator.paginate(Bucket=self.bucket, Prefix=f'{template}/'):
+        for page in paginator.paginate(Bucket=self.bucket, Prefix=object_key(template)):
             keys = [{'Key': item['Key']} for item in page.get('Contents', [])]
             if keys:
                 self.client.delete_objects(Bucket=self.bucket, Delete={'Objects': keys})

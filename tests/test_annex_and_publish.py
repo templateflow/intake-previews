@@ -129,9 +129,22 @@ class FakeS3:
         self.calls.append(('delete', [o['Key'] for o in Delete['Objects']]))
 
 
+def test_s3_store_refuses_other_buckets_and_paths(tmp_path):
+    with pytest.raises(ValueError, match='only'):
+        S3Store('templateflow', client=FakeS3())
+    store = S3Store('templateflow-previews', client=FakeS3())
+    (tmp_path / 'f').write_bytes(b'x')
+    for template, rel in (('../templateflow', 'x'), ('tpl-Sub', '../../x'), ('tpl-Sub', '/abs')):
+        with pytest.raises(ValueError, match='refusing'):
+            store.put(template, rel, tmp_path / 'f', 'id')
+    with pytest.raises(ValueError, match='refusing'):
+        store.delete('templateflow', ['tpl-MNI152NLin2009cAsym'])
+    assert store.client.calls == []
+
+
 def test_s3_uploads_are_never_html(tmp_path):
     client = FakeS3()
-    store = S3Store('bucket', client=client)
+    store = S3Store('templateflow-previews', client=client)
     (tmp_path / 'f').write_bytes(b'x')
     store.put('tpl-Sub', 'tpl-Sub_T1w.nii.gz', tmp_path / 'f', KEY)
     store.put('tpl-Sub', 'tpl-Sub_T1w.json', tmp_path / 'f', 'sha256:x')
@@ -150,3 +163,48 @@ def test_comments_cannot_mention_or_inject():
     assert "`HTTP 404 from @evil 'code' <b>`" in body
     assert body.startswith(MARKER)
     assert '**https://site/templates/Sub/**' in body
+
+
+def test_plan_summary_and_approval(monkeypatch, tmp_path):
+    sub = Submission(
+        'tpl-Sub',
+        7,
+        'https://github.com/templateflow/templateflow/pull/7',
+        't',
+        'a',
+        'someone',
+        'https://github.com/someone/tpl-Sub',
+        'main',
+        'c' * 40,
+    )
+    monkeypatch.setattr(build, 'open_submissions', lambda: [sub])
+    deployed = {
+        'collector': build.__version__,
+        'gallery': build.tfgallery.__version__,
+        'templates': {
+            'tpl-Sub': {'pr': 7, 'commit': 'b' * 40},
+            'tpl-Gone': {'pr': 5, 'commit': 'd' * 40},
+        },
+    }
+    monkeypatch.setattr(build, '_deployed_manifest', lambda url: deployed)
+    result = build.plan('https://site')
+    assert result['changed']
+    assert (
+        '| `tpl-Sub` | [#7](https://github.com/templateflow/templateflow/pull/7) | '
+        '`someone/tpl-Sub@ccccccc` | updated (was bbbbbbb) |' in result['summary']
+    )
+    assert '`tpl-Gone`' in result['summary']
+    assert 's3://templateflow-previews' in result['summary']
+
+    # A plan approved before the dataset moved again is refused: nothing is uploaded
+    stale = {'templates': {'tpl-Sub': {'pr': 7, 'commit': 'e' * 40}}}
+    store = DirStore(tmp_path / 'store')
+    with pytest.raises(build.PlanChanged):
+        build.build(tmp_path / 'site', tmp_path / 'work', store, 'x', approved=stale)
+    assert not (tmp_path / 'store' / 'tpl-Sub').exists()
+
+    # Nothing changed: nothing to approve
+    deployed['templates'] = {'tpl-Sub': {'pr': 7, 'commit': 'c' * 40}}
+    result = build.plan('https://site')
+    assert not result['changed']
+    assert 'nothing to upload' in result['summary']

@@ -27,6 +27,16 @@ def main(argv: list[str] | None = None) -> int:
     build.add_argument('--site-url', default=SITE_URL, help='deployed site (for its manifest)')
     build.add_argument('--force', action='store_true', help='rebuild even if nothing changed')
     build.add_argument('--comments', type=Path, help='write the PR comments to post here')
+    build.add_argument(
+        '--approved',
+        type=Path,
+        help='manifest of the approved plan: refuse to build anything else',
+    )
+
+    plan = sub.add_parser('plan', help='what a build would upload (no credentials needed)')
+    plan.add_argument('--out', type=Path, help='write the planned manifest here (JSON)')
+    plan.add_argument('--site-url', default=SITE_URL, help='deployed site (for its manifest)')
+    plan.add_argument('--force', action='store_true', help='plan a rebuild of everything')
 
     comment = sub.add_parser('comment', help='post the PR comments written by build')
     comment.add_argument('comments', type=Path)
@@ -41,6 +51,16 @@ def main(argv: list[str] | None = None) -> int:
 
         return post_all(opts.comments)
 
+    if opts.command == 'plan':
+        from .build import plan as run_plan
+
+        result = run_plan(opts.site_url, opts.force)
+        print(result['summary'])
+        if opts.out:
+            opts.out.write_text(json.dumps(result['manifest'], indent=1, sort_keys=True) + '\n')
+        _github_outputs(result['changed'], result['summary'])
+        return 0
+
     from .build import build as run_build
     from .publish import DirStore, S3Store
 
@@ -52,14 +72,31 @@ def main(argv: list[str] | None = None) -> int:
         if not opts.data_base_url:
             parser.error('--data-dir needs --data-base-url')
         base = opts.data_base_url
-    result = run_build(opts.site, opts.work, store, base, force=opts.force, site_url=opts.site_url)
+    approved = json.loads(opts.approved.read_text()) if opts.approved else None
+    result = run_build(
+        opts.site,
+        opts.work,
+        store,
+        base,
+        force=opts.force,
+        site_url=opts.site_url,
+        approved=approved,
+    )
     if opts.comments:
         opts.comments.write_text(json.dumps(result['comments'], indent=1) + '\n')
-    if 'GITHUB_OUTPUT' in os.environ:
-        with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-            out.write(f'changed={"true" if result["changed"] else "false"}\n')
+    _github_outputs(result['changed'])
     print(f'Changed: {result["changed"]}; {len(result["comments"])} comment(s) to post')
     return 0
+
+
+def _github_outputs(changed: bool, summary: str | None = None) -> None:
+    """Step output ``changed`` and the job summary, when running in GitHub Actions."""
+    if 'GITHUB_OUTPUT' in os.environ:
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+            out.write(f'changed={"true" if changed else "false"}\n')
+    if summary and 'GITHUB_STEP_SUMMARY' in os.environ:
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+            out.write(summary + '\n')
 
 
 if __name__ == '__main__':

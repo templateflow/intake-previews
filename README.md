@@ -36,8 +36,13 @@ Submissions are untrusted.
 - **Only expected files are published:** data and small text files, with an allowlisted
   content type (never HTML) and `Content-Disposition: attachment`. Metadata are escaped
   in the pages, and comments quote file names and errors as code.
-- **Limited credentials:** the workflow writes only to the previews bucket (an IAM role
-  through GitHub OIDC, with no stored key), and comments only through the App.
+- **Uploads need a human:** the workflow first plans, without credentials, what changed
+  since the deployed site (shown in the run's summary). The only job holding AWS credentials
+  runs in the `previews-upload` environment, which waits for a reviewer's approval, and
+  uploads exactly the approved plan: if a submission changed meanwhile, it stops.
+- **Only the previews bucket:** the organization's AWS keys may reach other buckets (the
+  Archive's), so the code refuses any bucket but `templateflow-previews` and any key outside
+  a `tpl-<ID>/` folder. Comments go through the App only.
 
 ## Setup
 
@@ -62,39 +67,18 @@ CORS (as the Archive's bucket, so the viewer can read ranges):
 Lifecycle: abort incomplete multipart uploads after 1 day. Previews of closed or merged
 pull requests are deleted by the workflow.
 
-### IAM role for GitHub OIDC
-
-With the `token.actions.githubusercontent.com` identity provider in the account, a role
-trusted only by this repository's `main` branch:
-
-```json
-{"Version": "2012-10-17", "Statement": [{"Effect": "Allow",
-  "Principal": {"Federated": "arn:aws:iam::<ACCOUNT>:oidc-provider/token.actions.githubusercontent.com"},
-  "Action": "sts:AssumeRoleWithWebIdentity",
-  "Condition": {"StringEquals": {
-    "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-    "token.actions.githubusercontent.com:sub": "repo:templateflow/intake-previews:ref:refs/heads/main"}}}]}
-```
-
-and allowed to manage the bucket's objects only:
-
-```json
-{"Version": "2012-10-17", "Statement": [
-  {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::templateflow-previews"},
-  {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-   "Resource": "arn:aws:s3:::templateflow-previews/*"}]}
-```
-
 ### GitHub App and settings
 
 - **A GitHub App** (e.g. "TemplateFlow intake bot"), installed on templateflow/templateflow
   and templateflow/intake-previews, with permissions Actions: read and write (to dispatch
   this workflow) and Pull requests: read and write (to comment).
 - **This repository:**
-  - variables `PREVIEWS_BUCKET` (`templateflow-previews`), `PREVIEWS_AWS_ROLE` (the role's
-    ARN), `INTAKE_APP_CLIENT_ID` (the App's Client ID), and `PREVIEW_COMMENTS` (`true` once
-    comments should be posted);
-  - secret `INTAKE_APP_KEY`;
+  - environment `previews-upload` with required reviewers (the people allowed to approve
+    uploads) and deployments limited to the `main` branch;
+  - variables `PREVIEWS_BUCKET` (`templateflow-previews`), `INTAKE_APP_CLIENT_ID` (the App's
+    Client ID), and `PREVIEW_COMMENTS` (`true` once comments should be posted);
+  - secrets `INTAKE_APP_KEY`, and `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (the
+    organization's, allowed to write the previews bucket);
   - Pages source "GitHub Actions".
 - **templateflow/templateflow:** variable `INTAKE_APP_CLIENT_ID` and secret `INTAKE_APP_KEY`,
   for its `intake-preview.yml` (or define both once at the organization level, for these two

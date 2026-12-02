@@ -14,5 +14,7 @@ __version__ = '0.1.0'
 
 SUPERDATASET = 'templateflow/templateflow'
 SITE_URL = 'https://www.templateflow.org/intake-previews'
+#: The only bucket the collector ever writes to (credentials may reach others)
+PREVIEWS_BUCKET = 'templateflow-previews'
 #: Identifies the bot's comment on an intake pull request
 MARKER = '<!-- templateflow-intake-preview -->'
