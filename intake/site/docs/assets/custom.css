@@ -1,0 +1,8 @@
+/* Footer: legible copyright line (Material's default is below 4.5:1), as on www.templateflow.org */
+.md-copyright {
+  color: var(--md-footer-fg-color--light);
+}
+.md-copyright a {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}

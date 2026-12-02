@@ -1,0 +1,152 @@
+"""Reading submitted datasets with git alone, and publishing their files."""
+
+import hashlib
+import os
+import subprocess
+
+import pytest
+
+from intake import MARKER, annex, build
+from intake.build import _comment, publish_template
+from intake.prs import Submission
+from intake.publish import DirStore, S3Store
+
+CONTENT = b'\x1f\x8b fake nifti' * 50
+MD5 = hashlib.md5(CONTENT).hexdigest()  # noqa: S324
+KEY = f'MD5E-s{len(CONTENT)}--{MD5}.nii.gz'
+NOURL_KEY = 'MD5E-s10--0123456789abcdef0123456789abcdef.nii.gz'
+
+
+def _git(*args, cwd):
+    subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True)  # noqa: S603, S607
+
+
+@pytest.fixture
+def dataset(tmp_path):
+    """A submission as git sees it: annex symlinks, sidecars, a git-annex branch."""
+    repo = tmp_path / 'tpl-Sub'
+    repo.mkdir()
+    _git('init', '-q', '-b', 'main', cwd=repo)
+    _git('config', 'user.email', 'test@example.org', cwd=repo)
+    _git('config', 'user.name', 'Test', cwd=repo)
+    (repo / 'template_description.json').write_text('{"Identifier": "Sub", "Name": "Sub"}')
+    (repo / 'tpl-Sub_T1w.json').write_text('{}')
+    os.symlink(f'.git/annex/objects/Ab/Cd/{KEY}/{KEY}', repo / 'tpl-Sub_T1w.nii.gz')
+    os.symlink(f'.git/annex/objects/Ef/Gh/{NOURL_KEY}/{NOURL_KEY}', repo / 'tpl-Sub_T2w.nii.gz')
+    os.symlink('/etc/passwd', repo / 'tpl-Sub_PD.json')
+    _git('add', '-A', cwd=repo)
+    _git('commit', '-q', '-m', 'init', cwd=repo)
+    # The git-annex branch, as the clone's remote-tracking ref
+    _git('checkout', '-q', '--orphan', 'annex', cwd=repo)
+    _git('rm', '-q', '-rf', '--cached', '.', cwd=repo)
+    branch = tmp_path / 'annex-branch'
+    (branch / 'a12' / 'b34').mkdir(parents=True)
+    (branch / 'a12' / 'b34' / f'{KEY}.log.web').write_text(
+        '1700000000s 1 https://good.example.org/t1w.nii.gz\n'
+        '1700000000s 1 http://insecure.example.org/t1w.nii.gz\n'
+    )
+    (branch / 'remote.log').write_text(
+        'b4ba autoenable=true externaltype=osf name=osf-storage node=grxq5 type=external '
+        'timestamp=1779969956s\n'
+        'f333 autoenable=true location=https://gin.g-node.org/someone/tpl-Sub name=gin-src '
+        'type=git timestamp=1711458903s\n'
+        'e111 location=file:///etc name=local type=git timestamp=1711458903s\n'
+    )
+    work = {'GIT_DIR': str(repo / '.git'), 'GIT_WORK_TREE': str(branch)}
+    env = {**os.environ, **work}
+    subprocess.run(['git', 'add', '-A'], env=env, check=True)  # noqa: S607
+    subprocess.run(['git', 'commit', '-q', '-m', 'annex'], env=env, check=True)  # noqa: S607
+    _git('update-ref', 'refs/remotes/origin/git-annex', 'annex', cwd=repo)
+    _git('checkout', '-q', '-f', 'main', cwd=repo)
+    return repo
+
+
+def test_annexed_files_and_branch(dataset, monkeypatch):
+    monkeypatch.setattr(annex, 'osf_files', lambda node: {})
+    files = annex.annexed_files(dataset, 'tpl-Sub')
+    assert files == {'tpl-Sub_T1w.nii.gz': KEY, 'tpl-Sub_T2w.nii.gz': NOURL_KEY}
+    info = annex.read_annex_branch(dataset)
+    assert info.urls == {KEY: ['https://good.example.org/t1w.nii.gz']}
+    assert info.osf_nodes == ['grxq5']
+    assert info.gin_repos == ['https://gin.g-node.org/someone/tpl-Sub']
+    urls, guesses = annex.resolve_urls({KEY}, info, 'https://gin.g-node.org/other/tpl-Sub')
+    assert guesses == {annex.gin_object_url('https://gin.g-node.org/other/tpl-Sub', KEY)}
+    # GIN first (recorded, then guessed), then the registered URL; OSF is listed later
+    assert [u.split('/annex/')[0] for u in urls[KEY][:2]] == [
+        'https://gin.g-node.org/someone/tpl-Sub',
+        'https://gin.g-node.org/other/tpl-Sub',
+    ]
+    assert urls[KEY][2] == 'https://good.example.org/t1w.nii.gz'
+
+
+def test_local_clones_are_refused(dataset, tmp_path):
+    with pytest.raises(subprocess.CalledProcessError):
+        annex.clone(f'file://{dataset}', 'main', tmp_path / 'clone')
+    with pytest.raises(subprocess.CalledProcessError):
+        annex.clone(str(dataset), 'main', tmp_path / 'clone2')
+
+
+def test_publish_template(dataset, tmp_path, monkeypatch):
+    def fake_download(urls, key, dest, max_bytes, guesses=frozenset()):
+        # Only the registered URL serves content (GIN does not have these files)
+        if not any(u.startswith('https://good.example.org/') for u in urls):
+            raise build.FetchError('no public URL is registered for it')
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(CONTENT)
+        return urls[0]
+
+    monkeypatch.setattr(build, 'download', fake_download)
+    monkeypatch.setattr(annex, 'osf_files', lambda node: {})
+    store = DirStore(tmp_path / 'store')
+    sub = Submission('tpl-Sub', 1, 'u', 't', 'a', 'someone', 'r', 'main', 'c' * 40)
+    files, problems = publish_template(sub, dataset, store, tmp_path / 'work')
+    assert files == ['template_description.json', 'tpl-Sub_T1w.json', 'tpl-Sub_T1w.nii.gz']
+    assert problems == {'tpl-Sub_T2w.nii.gz': 'no public URL is registered for it'}
+    # The symlink to /etc/passwd was neither read nor published
+    assert not (tmp_path / 'store' / 'tpl-Sub' / 'tpl-Sub_PD.json').exists()
+    assert (tmp_path / 'store' / 'tpl-Sub' / 'tpl-Sub_T1w.nii.gz').read_bytes() == CONTENT
+
+    # A second run does not download what is published already (failures are retried)
+    def again(urls, key, dest, max_bytes, guesses=frozenset()):
+        if key == KEY:
+            pytest.fail('downloaded again')
+        raise build.FetchError('no public URL is registered for it')
+
+    monkeypatch.setattr(build, 'download', again)
+    files2, problems2 = publish_template(sub, dataset, store, tmp_path / 'work')
+    assert files2 == files
+    assert problems2 == problems
+
+
+class FakeS3:
+    def __init__(self):
+        self.calls = []
+
+    def upload_file(self, source, bucket, key, ExtraArgs):
+        self.calls.append(('upload', key, ExtraArgs))
+
+    def delete_objects(self, Bucket, Delete):
+        self.calls.append(('delete', [o['Key'] for o in Delete['Objects']]))
+
+
+def test_s3_uploads_are_never_html(tmp_path):
+    client = FakeS3()
+    store = S3Store('bucket', client=client)
+    (tmp_path / 'f').write_bytes(b'x')
+    store.put('tpl-Sub', 'tpl-Sub_T1w.nii.gz', tmp_path / 'f', KEY)
+    store.put('tpl-Sub', 'tpl-Sub_T1w.json', tmp_path / 'f', 'sha256:x')
+    (_, key, args), (_, _, args2) = client.calls
+    assert key == 'tpl-Sub/tpl-Sub_T1w.nii.gz'
+    assert args['ContentType'] == 'application/gzip'
+    assert args['ContentDisposition'] == 'attachment'
+    assert args2['ContentType'] == 'text/plain; charset=utf-8'
+    store.delete('tpl-Sub', [f'f{i}' for i in range(1500)])
+    assert [len(c[1]) for c in client.calls[2:]] == [1000, 500]
+
+
+def test_comments_cannot_mention_or_inject():
+    sub = Submission('tpl-Sub', 7, 'u', 't', 'a', 'someone', 'r', 'main', 'c' * 40)
+    body = _comment(sub, ['a'], {'x.nii.gz': 'HTTP 404 from @evil `code` <b>'}, 'https://site')
+    assert "`HTTP 404 from @evil 'code' <b>`" in body
+    assert body.startswith(MARKER)
+    assert '**https://site/templates/Sub/**' in body

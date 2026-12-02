@@ -1,0 +1,22 @@
+name: Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-26.04
+    steps:
+    - uses: actions/checkout@v7
+    - uses: astral-sh/setup-uv@v10
+      with:
+        python-version: '3.12'
+    - run: uv sync --frozen
+    - run: uv run ruff check intake tests
+    - run: uv run ruff format --check intake tests
+    - run: uv run pytest -q

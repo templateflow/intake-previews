@@ -1,0 +1,18 @@
+"""Previews of the templates proposed to the TemplateFlow Archive.
+
+Every open pull request on templateflow/templateflow that adds a ``tpl-<ID>.toml`` names a
+contributor's DataLad dataset (``github.com/<user>/tpl-<ID>``). The collector clones it
+with git only, finds where each annexed file can be downloaded (registered URLs, or the
+OSF node it was uploaded to), copies the files to the previews bucket after checking them
+against their annex key, and builds the gallery site for them.
+
+Submissions are untrusted: nothing from them is executed, symlinks are never followed,
+downloads only go to public https hosts, and every file must match its checksum.
+"""
+
+__version__ = '0.1.0'
+
+SUPERDATASET = 'templateflow/templateflow'
+SITE_URL = 'https://www.templateflow.org/intake-previews'
+#: Identifies the bot's comment on an intake pull request
+MARKER = '<!-- templateflow-intake-preview -->'

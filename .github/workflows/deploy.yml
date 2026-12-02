@@ -1,0 +1,116 @@
+# Build the previews of the templates under review and publish them to GitHub Pages.
+#
+# Data go to the previews S3 bucket; the site (HTML, JSON, thumbnails) is deployed as a
+# Pages artifact, so nothing is committed and the repository does not grow.
+#
+# Repository variables: PREVIEWS_BUCKET, PREVIEWS_AWS_ROLE (IAM role for GitHub OIDC),
+# INTAKE_APP_ID and PREVIEW_COMMENTS ('true' to comment on the pull requests).
+# Repository secret: INTAKE_APP_KEY (the GitHub App's private key).
+
+name: Deploy previews
+
+# templateflow/templateflow's intake-preview.yml dispatches this on intake PR events; the
+# daily run picks up datasets updated without touching their pull request.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Intake pull request that triggered the run (for the record)
+        required: false
+        type: string
+      force:
+        description: Rebuild even if nothing changed
+        type: boolean
+        default: false
+  schedule:
+    - cron: '23 5 * * *'
+  push:
+    branches: [ main ]
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Nothing to do until the bucket is configured
+    if: vars.PREVIEWS_BUCKET != ''
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      id-token: write  # the AWS role, through GitHub OIDC
+    outputs:
+      changed: ${{ steps.build.outputs.changed }}
+    steps:
+    - uses: actions/checkout@v7
+    - uses: astral-sh/setup-uv@v10
+      with:
+        python-version: '3.12'
+    - name: Install
+      run: uv sync --frozen --no-dev
+    - uses: aws-actions/configure-aws-credentials@v6
+      with:
+        role-to-assume: ${{ vars.PREVIEWS_AWS_ROLE }}
+        aws-region: us-east-1
+    - name: Build the previews
+      id: build
+      env:
+        GH_TOKEN: ${{ github.token }}
+        BUCKET: ${{ vars.PREVIEWS_BUCKET }}
+        TRIGGER_PR: ${{ inputs.pr }}
+        # A push changes the collector or the site: rebuild everything
+        FORCE: ${{ (github.event_name == 'push' || inputs.force) && '--force' || '' }}
+      run: |
+        echo "Event: $GITHUB_EVENT_NAME ${TRIGGER_PR:+(intake PR $TRIGGER_PR)}"
+        uv run --no-dev python -m intake -v build site --bucket "$BUCKET" \
+          --comments comments.json $FORCE
+    - uses: actions/upload-pages-artifact@v5
+      if: steps.build.outputs.changed == 'true'
+      with:
+        path: site
+    - uses: actions/upload-artifact@v7
+      if: steps.build.outputs.changed == 'true'
+      with:
+        name: comments
+        path: comments.json
+        retention-days: 7
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-26.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+    - id: deployment
+      uses: actions/deploy-pages@v5
+
+  comment:
+    # Comments go to contributors' pull requests: enabled by the PREVIEW_COMMENTS variable
+    needs: [ build, deploy ]
+    if: needs.build.outputs.changed == 'true' && vars.PREVIEW_COMMENTS == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/download-artifact@v8
+      with:
+        name: comments
+    - uses: actions/create-github-app-token@v3
+      id: app
+      with:
+        app-id: ${{ vars.INTAKE_APP_ID }}
+        private-key: ${{ secrets.INTAKE_APP_KEY }}
+        owner: templateflow
+        repositories: templateflow
+    - name: Comment on the pull requests
+      env:
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+      # The comment step needs only the standard library
+      run: python3 -m intake comment comments.json

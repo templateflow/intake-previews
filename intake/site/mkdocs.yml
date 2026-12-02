@@ -1,0 +1,52 @@
+site_name: TemplateFlow intake previews
+site_description: Previews of the templates proposed to the TemplateFlow Archive
+site_author: The NiPreps developers
+site_url: https://www.templateflow.org/intake-previews/
+
+repo_name: templateflow/templateflow
+repo_url: https://github.com/templateflow/templateflow
+
+copyright: Copyright &copy; The NiPreps developers
+
+nav:
+  - Home: index.md
+  - Templates under review: templates/index.md
+  - TemplateFlow: https://www.templateflow.org/
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme)"
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/brightness-4
+        name: Follow the system preference
+
+plugins:
+  # gallery-data/ is written by the collector (python -m intake build)
+  - tfgallery:
+      data_dir: gallery-data
+      title: Templates under review
+      intro: >-
+        Templates proposed for the TemplateFlow Archive, while they are being reviewed.
+        Open one to explore its images, atlases and surfaces, and to follow its review.
+      banner: >-
+        Under review: these templates are not part of the TemplateFlow Archive and may
+        change before they are accepted.
+
+extra_css:
+  - assets/custom.css
+
+markdown_extensions:
+  - admonition
+  - toc:
+      permalink: true
