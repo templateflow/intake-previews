@@ -8,14 +8,18 @@ A template is proposed with a pull request on
 `tpl-<ID>.toml`, naming the contributor's DataLad dataset (`github.com/<user>/tpl-<ID>`).
 For every open proposal, this repository's workflow:
 
-1. clones the dataset with git (without its annexed content);
+1. clones the dataset with git (without its annexed content), and checks it against the
+   TemplateFlow rules with `tfmgr validate --mode strict`
+   ([python-manager](https://github.com/templateflow/python-manager)), the check the
+   intake applies (names, layout, metadata, tables, licenses and atlases; not the images);
 2. finds where each annexed file can be downloaded: the URLs registered in the dataset
    (`git annex registerurl`, `addurl`, `datalad addurls`), or the OSF node it was uploaded to;
 3. downloads the files the viewer needs, checks each against its annex key (size and
    checksum), and publishes them to the previews S3 bucket;
 4. builds the site with the [TemplateFlow gallery](https://github.com/templateflow/gallery)
    (the same profile pages as <https://www.templateflow.org/templates/>), deploys it to
-   GitHub Pages, and comments on each pull request with its preview and anything missing.
+   GitHub Pages, and comments on each pull request with its preview, anything missing, and
+   what the rules report.
 
 Runs are triggered by the intake pull requests (through a GitHub App), daily, and by hand.
 A run stops early when no proposal changed since the deployed site (`manifest.json`).

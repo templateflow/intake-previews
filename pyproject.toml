@@ -9,6 +9,7 @@ dependencies = [
   "boto3>=1.35",
   "mkdocs-material>=9.5",
   "templateflow-gallery[render] @ git+https://github.com/templateflow/gallery@v0.5.2",
+  "tfmanager @ git+https://github.com/templateflow/python-manager.git@26.0.0rc2",
 ]
 
 [dependency-groups]

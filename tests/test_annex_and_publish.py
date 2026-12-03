@@ -165,6 +165,64 @@ def test_comments_cannot_mention_or_inject():
     assert '**https://site/templates/Sub/**' in body
 
 
+def test_rules_in_comments_cannot_mention_or_inject():
+    sub = Submission('tpl-Sub', 7, 'u', 't', 'a', 'someone', 'r', 'main', 'c' * 40)
+    validation = {
+        'ruleset': '2.0.0',
+        'mode': 'strict',
+        'summary': {'error': 2, 'warning': 1, 'info': 0},
+        'issues': [
+            {
+                'code': 'TF504',
+                'slug': 'missing-license-file',
+                'severity': 'error',
+                'path': 'LICENSE',
+                'message': 'Missing.',
+            },
+            {
+                'code': 'TF103',
+                'slug': 'entity-order',
+                'severity': 'error',
+                'path': 'tpl-Sub_`x`_@evil.nii.gz',
+                'message': '<img src=x> @evil\nnext line',
+                'suggestion': '[link](https://evil.example)',
+            },
+            {
+                'code': '[TF999](https://evil.example)',
+                'slug': 'x',
+                'severity': 'warning',
+                'message': 'dropped',
+            },
+        ],
+    }
+    body = _comment(sub, ['a'], {}, 'https://site', validation)
+    assert '**2 errors**, which the intake refuses; 1 warning' in body
+    assert '| [TF504](https://www.templateflow.org/docs/contributing/validation/#tf504) ' in body
+    assert "- TF103 `tpl-Sub_'x'_@evil.nii.gz`: `<img src=x> @evil next line`" in body
+    assert 'Suggested: `[link](https://evil.example)`' in body
+    assert 'dropped' not in body
+    assert 'TF999' not in body
+
+    passed = {**validation, 'summary': {'error': 0, 'warning': 0, 'info': 3}, 'issues': []}
+    body = _comment(sub, ['a'], {}, 'https://site', passed)
+    assert 'No errors; 0 warnings' in body
+    assert '<details>' not in body
+    assert 'could not be checked' in _comment(sub, ['a'], {}, 'https://site', None)
+
+
+def test_validate_reads_neither_data_nor_links(dataset):
+    from intake.validation import validate
+
+    result = validate(dataset)
+    assert result['mode'] == 'strict'
+    codes = {i['code'] for i in result['issues']}
+    # No LICENSE, no README.md; template_description.json misses required fields
+    assert {'TF504', 'TF340', 'TF301'} <= codes
+    assert result['summary']['error'] > 0
+    # tpl-Sub_PD.json links to /etc/passwd: never read
+    assert not any('root:' in str(i) for i in result['issues'])
+
+
 def test_plan_summary_and_approval(monkeypatch, tmp_path):
     sub = Submission(
         'tpl-Sub',
@@ -181,6 +239,7 @@ def test_plan_summary_and_approval(monkeypatch, tmp_path):
     deployed = {
         'collector': build.__version__,
         'gallery': build.tfgallery.__version__,
+        'validator': build.validator_version(),
         'templates': {
             'tpl-Sub': {'pr': 7, 'commit': 'b' * 40},
             'tpl-Gone': {'pr': 5, 'commit': 'd' * 40},
@@ -209,6 +268,12 @@ def test_plan_summary_and_approval(monkeypatch, tmp_path):
     assert not result['changed']
     assert 'nothing to upload' in result['summary']
 
+    # A new validator rebuilds every preview (and updates every comment)
+    deployed['validator'] = '0.0.1'
+    result = build.plan('https://site')
+    assert result['changed']
+    assert f'validator {build.validator_version()}: every preview is rebuilt' in result['summary']
+
 
 def test_plan_retries_incomplete_previews_and_follows_the_annex_branch(monkeypatch):
     sub = Submission(
@@ -224,7 +289,11 @@ def test_plan_retries_incomplete_previews_and_follows_the_annex_branch(monkeypat
         annex='a' * 40,
     )
     monkeypatch.setattr(build, 'open_submissions', lambda: [sub])
-    versions = {'collector': build.__version__, 'gallery': build.tfgallery.__version__}
+    versions = {
+        'collector': build.__version__,
+        'gallery': build.tfgallery.__version__,
+        'validator': build.validator_version(),
+    }
     same = {'pr': 7, 'commit': 'c' * 40, 'annex': 'a' * 40}
 
     # Complete and unchanged: nothing to do

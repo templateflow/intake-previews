@@ -7,6 +7,7 @@ import html
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import urllib.request
@@ -21,6 +22,7 @@ from .annex import annexed_files, clone, read_annex_branch, resolve_urls
 from .fetch import FetchError, download
 from .prs import Submission, open_submissions
 from .publish import Store, content_type, plan_sync
+from .validation import validate, validator_version
 
 LOGGER = logging.getLogger('intake')
 MAX_FILE = 2 * 1000**3
@@ -28,6 +30,16 @@ MAX_TEMPLATE = 5 * 1000**3
 #: Thumbnails are not rendered from images larger than this once decompressed
 MAX_THUMB_SOURCE = 1000**3
 NOT_NEEDED = 'not needed by the viewer'
+RULES_DOCS = 'https://www.templateflow.org/docs/contributing/validation/'
+#: Issues listed in a PR comment (the table counts all of them)
+MAX_LISTED = 30
+#: Versions a deployed site was built with: when one changes, every preview is rebuilt
+VERSIONS = ('collector', 'gallery', 'validator')
+
+
+def _code(text) -> str:
+    """Inline code that cannot mention anyone, break out, or run long."""
+    return '`' + str(text).replace('`', "'").replace('\n', ' ')[:300] + '`'
 
 
 def _sha256(path: Path) -> str:
@@ -122,11 +134,59 @@ def _deployed_manifest(site_url: str) -> dict | None:
         return None
 
 
+def _rules_section(validation: dict | None) -> list[str]:
+    """The comment's report of the TemplateFlow rules (``tfmgr validate --mode strict``)."""
+    lines = ['', '#### TemplateFlow rules', '']
+    if validation is None:
+        return [*lines, 'The rules could not be checked (see the run log).']
+    counts = validation['summary']
+    errors, warnings = counts.get('error', 0), counts.get('warning', 0)
+    status = (
+        f'**{errors} error{"s" if errors != 1 else ""}**, which the intake refuses'
+        if errors
+        else 'No errors'
+    )
+    lines.append(
+        f'{status}; {warnings} warning{"s" if warnings != 1 else ""} '
+        f'(rule set {_code(validation["ruleset"])}, {validation["mode"]} mode, without '
+        f'the image data). [What each rule means]({RULES_DOCS}).'
+    )
+    issues = [
+        i
+        for i in validation['issues']
+        if re.fullmatch(r'TF[0-9]{3}', i.get('code', ''))
+        and re.fullmatch(r'[a-z0-9-]+', i.get('slug', ''))
+        and i.get('severity') in ('error', 'warning')
+    ]
+    if not issues:
+        return lines
+    rules: dict[tuple[str, str, str], int] = {}
+    for i in issues:
+        rule = (i['severity'], i['code'], i['slug'])
+        rules[rule] = rules.get(rule, 0) + 1
+    lines += ['', '| Rule | Severity | Files |', '|---|---|---|']
+    for (severity, code, slug), n in sorted(rules.items()):
+        lines.append(f'| [{code}]({RULES_DOCS}#{code.lower()}) {slug} | {severity} | {n} |')
+    lines += ['', '<details><summary>Issues</summary>', '']
+    for i in issues[:MAX_LISTED]:
+        hint = f' Suggested: {_code(i["suggestion"])}' if i.get('suggestion') else ''
+        where = _code(i.get('path') or i.get('template') or '')
+        lines.append(f'- {i["code"]} {where}: {_code(i.get("message", ""))}{hint}')
+    if len(issues) > MAX_LISTED:
+        lines.append(f'- and {len(issues) - MAX_LISTED} more')
+    lines += ['', '</details>']
+    return lines
+
+
 def _comment(
-    sub: Submission, available: list[str], problems: dict[str, str], site_url: str
+    sub: Submission,
+    available: list[str],
+    problems: dict[str, str],
+    site_url: str,
+    validation: dict | None = None,
 ) -> str:
-    """The PR comment: the preview link and what is missing from it."""
-    code = lambda text: '`' + str(text).replace('`', "'").replace('\n', ' ')[:300] + '`'  # noqa: E731
+    """The PR comment: the preview link, what is missing from it, and the rules report."""
+    code = _code
     lines = [MARKER, f'### Preview of {code(sub.template)}', '']
     if sub.problem:
         lines += [f'The preview could not be built: {code(sub.problem)}', '']
@@ -140,6 +200,7 @@ def _comment(
             lines += [f'- {code(rel)}: {code(why)}' for rel, why in sorted(fetch.items())[:50]]
             if len(fetch) > 50:
                 lines.append(f'- and {len(fetch) - 50} more')
+        lines += _rules_section(validation)
     note = (
         '<sub>Updated automatically when the dataset changes. Previews are not part of the '
         'TemplateFlow Archive.</sub>'
@@ -198,6 +259,7 @@ def plan(site_url: str = SITE_URL, force: bool = False) -> dict:
     manifest = {
         'collector': __version__,
         'gallery': tfgallery.__version__,
+        'validator': validator_version(),
         'templates': {s.template: _identity(s) for s in subs},
     }
     deployed = _deployed_manifest(site_url)
@@ -220,7 +282,7 @@ def _same_build(deployed: dict | None, manifest: dict) -> bool:
     """Whether the deployed site was built from the same submissions and versions."""
     if not deployed:
         return False
-    if any(deployed.get(k) != manifest[k] for k in ('collector', 'gallery')):
+    if any(deployed.get(k) != manifest[k] for k in VERSIONS):
         return False
     before = deployed.get('templates', {})
     keys = ('pr', 'commit', 'annex')
@@ -276,9 +338,11 @@ def plan_summary(
             'Pull requests closed or merged (their preview data are deleted): '
             + ', '.join(f'`{t}`' for t in gone),
         ]
-    versions = ('collector', 'gallery')
-    if any((deployed or {}).get(k) != manifest[k] for k in versions):
-        rebuilt = f'Collector {manifest["collector"]}, gallery {manifest["gallery"]}'
+    if any((deployed or {}).get(k) != manifest[k] for k in VERSIONS):
+        rebuilt = (
+            f'Collector {manifest["collector"]}, gallery {manifest["gallery"]}, '
+            f'validator {manifest["validator"]}'
+        )
         lines += ['', f'{rebuilt}: every preview is rebuilt.']
     approve = (
         'Approving the `previews-upload` deployment uploads the data of these submissions to '
@@ -332,9 +396,12 @@ def build(
     review: dict[str, dict] = {}
     comments = []
     previous = (deployed or {}).get('templates', {})
+    # A new validator may report differently: every comment is updated
+    new_rules = (deployed or {}).get('validator') != manifest['validator']
     for sub in subs:
         problems: dict[str, str] = {}
         files: list[str] = []
+        validation = None
         if not sub.problem:
             dest = clones / sub.template
             try:
@@ -342,6 +409,7 @@ def build(
                 if commit != sub.commit:
                     LOGGER.warning('%s moved to %s while building', sub.template, commit)
                     sub.commit = commit
+                validation = validate(dest)
                 files, problems = publish_template(sub, dest, store, work, max_file, max_template)
                 available[sub.template] = files
             except Exception as error:
@@ -356,15 +424,20 @@ def build(
             'repo': sub.repo or None,
             'commit': sub.commit,
             'problems': problems,
+            'validation': (
+                {k: validation[k] for k in ('ruleset', 'mode', 'summary')} if validation else None
+            ),
         }
         missing = sum(1 for why in problems.values() if why != NOT_NEEDED)
         before = previous.get(sub.template, {})
         if (
             force
+            or new_rules
             or {**before, 'missing': None} != {**_identity(sub), 'missing': None}
             or (before.get('missing') != missing)
         ):
-            comments.append({'pr': sub.pr, 'body': _comment(sub, files, problems, site_url)})
+            body = _comment(sub, files, problems, site_url, validation)
+            comments.append({'pr': sub.pr, 'body': body})
         # Files that could not be downloaded are retried by the next runs
         manifest['templates'][sub.template] = {**_identity(sub), 'missing': missing}
 
