@@ -197,7 +197,7 @@ def test_rules_in_comments_cannot_mention_or_inject():
     }
     body = _comment(sub, ['a'], {}, 'https://site', validation)
     assert '**2 errors**, which the intake refuses; 1 warning' in body
-    assert '| [TF504](https://www.templateflow.org/docs/contributing/validation/#tf504) ' in body
+    assert '| [TF504](https://www.templateflow.org/contributing/validation/#tf504) ' in body
     assert "- TF103 `tpl-Sub_'x'_@evil.nii.gz`: `<img src=x> @evil next line`" in body
     assert 'Suggested: `[link](https://evil.example)`' in body
     assert 'dropped' not in body

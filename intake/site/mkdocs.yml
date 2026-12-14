@@ -42,6 +42,8 @@ plugins:
       banner: >-
         Under review: these templates are not part of the TemplateFlow Archive and may
         change before they are accepted.
+      # tf:: links to the Archive's shared atlas pages and license texts
+      archive_url: https://www.templateflow.org
 
 extra_css:
   - assets/custom.css
