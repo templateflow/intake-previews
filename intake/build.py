@@ -30,7 +30,7 @@ MAX_TEMPLATE = 5 * 1000**3
 #: Thumbnails are not rendered from images larger than this once decompressed
 MAX_THUMB_SOURCE = 1000**3
 NOT_NEEDED = 'not needed by the viewer'
-RULES_DOCS = 'https://www.templateflow.org/docs/contributing/validation/'
+RULES_DOCS = 'https://www.templateflow.org/contributing/validation/'
 #: Issues listed in a PR comment (the table counts all of them)
 MAX_LISTED = 30
 #: Versions a deployed site was built with: when one changes, every preview is rebuilt
