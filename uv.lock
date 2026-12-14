@@ -1230,8 +1230,8 @@ wheels = [
 
 [[package]]
 name = "templateflow-gallery"
-version = "0.5.2"
-source = { git = "https://github.com/templateflow/gallery?rev=v0.5.2#dda04707ac0797f3d531a5408c1c0f6a6e05c9d6" }
+version = "0.6.0"
+source = { git = "https://github.com/templateflow/gallery?rev=v0.6.0#4d8bc12d29c7662ebf2064d577fcb7f889ddc09c" }
 dependencies = [
     { name = "jinja2" },
     { name = "mkdocs" },
@@ -1266,8 +1266,8 @@ dev = [
 requires-dist = [
     { name = "boto3", specifier = ">=1.35" },
     { name = "mkdocs-material", specifier = ">=9.5" },
-    { name = "templateflow-gallery", extras = ["render"], git = "https://github.com/templateflow/gallery?rev=v0.5.2" },
-    { name = "tfmanager", git = "https://github.com/templateflow/python-manager.git?rev=26.0.0rc4" },
+    { name = "templateflow-gallery", extras = ["render"], git = "https://github.com/templateflow/gallery?rev=v0.6.0" },
+    { name = "tfmanager", git = "https://github.com/templateflow/python-manager.git?rev=26.0.0rc16" },
 ]
 
 [package.metadata.requires-dev]
@@ -1278,8 +1278,8 @@ dev = [
 
 [[package]]
 name = "tfmanager"
-version = "26.0.0rc4"
-source = { git = "https://github.com/templateflow/python-manager.git?rev=26.0.0rc4#db1153aaff6a65c76b5d728b1d8728c551a346c0" }
+version = "26.0.0rc16"
+source = { git = "https://github.com/templateflow/python-manager.git?rev=26.0.0rc16#e2207ae927413f2ff0fbebb298418f0465d090a2" }
 dependencies = [
     { name = "click" },
     { name = "jsonschema" },
