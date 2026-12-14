@@ -41,6 +41,9 @@ def main(argv: list[str] | None = None) -> int:
     comment = sub.add_parser('comment', help='post the PR comments written by build')
     comment.add_argument('comments', type=Path)
 
+    notice = sub.add_parser('notice', help='tell new intake PRs where their preview will be')
+    notice.add_argument('--site-url', default=SITE_URL, help='deployed site')
+
     opts = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO if opts.verbose else logging.WARNING,
@@ -50,6 +53,11 @@ def main(argv: list[str] | None = None) -> int:
         from .comment import post_all
 
         return post_all(opts.comments)
+
+    if opts.command == 'notice':
+        from .comment import notify_all
+
+        return notify_all(opts.site_url)
 
     if opts.command == 'plan':
         from .build import plan as run_plan

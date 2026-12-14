@@ -1,4 +1,17 @@
-"""Post (or update) the preview comment on each intake pull request."""
+"""The bot's comments on intake pull requests (standard library only).
+
+Each intake pull request gets, from the GitHub App:
+
+1. a notice, the first time a run sees it: where its preview will be, and that previews are
+   built once a day and go online after a maintainer approves the upload;
+2. the preview comment, posted when its preview is first built and edited in place
+   afterwards: the link, the files missing from the preview, what the rules report;
+3. a short comment each time a new version of the preview goes online, which notifies the
+   pull request's participants (an edited comment notifies nobody).
+
+Posting compares with the comments already on the pull request, so running it again
+changes nothing.
+"""
 
 from __future__ import annotations
 
@@ -6,28 +19,111 @@ import json
 import logging
 from pathlib import Path
 
-from . import MARKER, SUPERDATASET
+from . import MARKER, NOTICE_MARKER, ONLINE_MARKER, SITE_URL, SUPERDATASET
 from .github import api, paginate
+from .prs import intake_file
 
 LOGGER = logging.getLogger('intake')
+MARKERS = (MARKER, NOTICE_MARKER, ONLINE_MARKER)
 
 
-def upsert(pr: int, body: str) -> str:
-    """Update the bot's marked comment on ``pr``, or create it. Returns its URL."""
-    for item in paginate(f'repos/{SUPERDATASET}/issues/{pr}/comments'):
-        user = item.get('user') or {}
-        if user.get('type') == 'Bot' and MARKER in (item.get('body') or ''):
-            return api(
-                f'repos/{SUPERDATASET}/issues/comments/{item["id"]}', 'PATCH', {'body': body}
-            )['html_url']
+def _bot_comments(pr: int) -> list[dict]:
+    """The App's comments on ``pr`` (comments by people are never taken for the bot's)."""
+    return [
+        item
+        for item in paginate(f'repos/{SUPERDATASET}/issues/{pr}/comments')
+        if (item.get('user') or {}).get('type') == 'Bot'
+        and any(m in (item.get('body') or '') for m in MARKERS)
+    ]
+
+
+def notice_body(template: str, site_url: str = SITE_URL) -> str:
+    """The first comment on an intake pull request.
+
+    >>> print(notice_body('tpl-Foo', 'https://example.org/previews'))
+    <!-- templateflow-intake-notice -->
+    ### Preview of `tpl-Foo`
+    <BLANKLINE>
+    Thank you for proposing `tpl-Foo`. Its preview will be published at:
+    <BLANKLINE>
+    **https://example.org/previews/templates/Foo/**
+    <BLANKLINE>
+    Previews are built once a day, and go online after a TemplateFlow maintainer approves \
+the upload: expect a day or two. We will comment here when the preview is online, and each \
+time a new version of it goes online (after you push changes to your dataset).
+    <BLANKLINE>
+    <sub>Previews are not part of the TemplateFlow Archive.</sub>
+    """
+    return '\n'.join(
+        [
+            NOTICE_MARKER,
+            f'### Preview of `{template}`',
+            '',
+            f'Thank you for proposing `{template}`. Its preview will be published at:',
+            '',
+            f'**{site_url}/templates/{template[4:]}/**',
+            '',
+            (
+                'Previews are built once a day, and go online after a TemplateFlow maintainer '
+                'approves the upload: expect a day or two. We will comment here when the '
+                'preview is online, and each time a new version of it goes online (after you '
+                'push changes to your dataset).'
+            ),
+            '',
+            '<sub>Previews are not part of the TemplateFlow Archive.</sub>',
+        ]
+    )
+
+
+def notify_all(site_url: str = SITE_URL) -> int:
+    """Post the notice on every open intake pull request the bot has not commented on yet."""
+    for pr in paginate(f'repos/{SUPERDATASET}/pulls', state='open'):
+        number = pr['number']
+        name = intake_file(paginate(f'repos/{SUPERDATASET}/pulls/{number}/files'))
+        if not name or _bot_comments(number):
+            continue
+        body = notice_body(name[: -len('.toml')], site_url)
+        url = api(f'repos/{SUPERDATASET}/issues/{number}/comments', 'POST', {'body': body})
+        print(f'#{number}: {url["html_url"]}')
+    return 0
+
+
+def upsert(pr: int, body: str, existing: list[dict]) -> str:
+    """Update the bot's preview comment on ``pr`` if it differs, or create it. Returns its URL."""
+    for item in existing:
+        if MARKER in (item.get('body') or ''):
+            if item.get('body') == body:
+                return item['html_url']
+            path = f'repos/{SUPERDATASET}/issues/comments/{item["id"]}'
+            return api(path, 'PATCH', {'body': body})['html_url']
     return api(f'repos/{SUPERDATASET}/issues/{pr}/comments', 'POST', {'body': body})['html_url']
 
 
+def announce(pr: int, body: str, details: str, existing: list[dict]) -> str | None:
+    """Post ``body`` (a version of the preview is online) unless that version was announced.
+
+    The first line of ``body`` is its marker, with the version.
+    """
+    marker = body.splitlines()[0]
+    if any(marker in (item.get('body') or '') for item in existing):
+        return None
+    text = f'{body}\n\nDetails: [the preview comment]({details}).'
+    return api(f'repos/{SUPERDATASET}/issues/{pr}/comments', 'POST', {'body': text})['html_url']
+
+
 def post_all(path: Path) -> int:
+    """Post the comments that ``build`` wrote (preview comments, then announcements)."""
     comments = json.loads(Path(path).read_text())
     for item in comments:
         pr = item.get('pr')
         if not isinstance(pr, int) or not isinstance(item.get('body'), str):
             continue
-        print(f'#{pr}: {upsert(pr, item["body"])}')
+        existing = _bot_comments(pr)
+        details = upsert(pr, item['body'], existing)
+        print(f'#{pr}: {details}')
+        online = item.get('online')
+        if isinstance(online, str) and online.startswith(ONLINE_MARKER):
+            url = announce(pr, online, details, existing)
+            if url:
+                print(f'#{pr}: {url}')
     return 0
