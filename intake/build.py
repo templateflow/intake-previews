@@ -17,7 +17,7 @@ import tfgallery
 from tfgallery.index import build_index
 from tfgallery.sources import DatasetSource, annex_key_size, valid_path
 
-from . import MARKER, PREVIEWS_BUCKET, SITE_URL, __version__
+from . import MARKER, ONLINE_MARKER, PREVIEWS_BUCKET, SITE_URL, __version__
 from .annex import annexed_files, clone, read_annex_branch, resolve_urls
 from .fetch import FetchError, download
 from .prs import Submission, open_submissions
@@ -209,6 +209,27 @@ def _comment(
     return '\n'.join(lines)
 
 
+def _online(sub: Submission, available: list[str], missing: int, site_url: str) -> str | None:
+    """The comment announcing that this version of the preview is online (None if not built).
+
+    Its marker carries the version (the dataset's two heads and the number of files missing
+    from the preview), so it is posted once per version, however often the site is rebuilt.
+    """
+    if sub.problem or not available:
+        return None
+    identity = json.dumps({**_identity(sub), 'missing': missing}, sort_keys=True)
+    version = hashlib.sha256(identity.encode()).hexdigest()[:16]
+    source = f'{sub.user}/{sub.template}@{(sub.commit or "")[:7]}'
+    return '\n'.join(
+        [
+            f'{ONLINE_MARKER} {version} -->',
+            f'The preview of {_code(sub.template)} is online: **{site_url}/templates/{sub.id}/**',
+            '',
+            f'Built from {_code(source)}.',
+        ]
+    )
+
+
 def _home_page(subs: list[Submission], docs: Path) -> None:
     """The site's home page, with the submissions that could not be previewed."""
     page = docs / 'index.md'
@@ -378,7 +399,7 @@ def build(
     from tfgallery.thumbs import render_thumbnails
 
     current = plan(site_url, force)
-    subs, manifest, deployed = current['subs'], current['manifest'], current['deployed']
+    subs, manifest = current['subs'], current['manifest']
     if approved is not None and not _same_build(approved, manifest):
         raise PlanChanged(
             'The submissions changed after the plan was approved: nothing was uploaded. '
@@ -395,9 +416,6 @@ def build(
     available: dict[str, list[str]] = {}
     review: dict[str, dict] = {}
     comments = []
-    previous = (deployed or {}).get('templates', {})
-    # A new validator may report differently: every comment is updated
-    new_rules = (deployed or {}).get('validator') != manifest['validator']
     for sub in subs:
         problems: dict[str, str] = {}
         files: list[str] = []
@@ -429,15 +447,14 @@ def build(
             ),
         }
         missing = sum(1 for why in problems.values() if why != NOT_NEEDED)
-        before = previous.get(sub.template, {})
-        if (
-            force
-            or new_rules
-            or {**before, 'missing': None} != {**_identity(sub), 'missing': None}
-            or (before.get('missing') != missing)
-        ):
-            body = _comment(sub, files, problems, site_url, validation)
-            comments.append({'pr': sub.pr, 'body': body})
+        # Every submission's comments: posting them changes only what differs on the PR
+        comments.append(
+            {
+                'pr': sub.pr,
+                'body': _comment(sub, files, problems, site_url, validation),
+                'online': _online(sub, files, missing, site_url),
+            }
+        )
         # Files that could not be downloaded are retried by the next runs
         manifest['templates'][sub.template] = {**_identity(sub), 'missing': missing}
 

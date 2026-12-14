@@ -12,17 +12,35 @@ For every open proposal, this repository's workflow:
    TemplateFlow rules with `tfmgr validate --mode strict`
    ([python-manager](https://github.com/templateflow/python-manager)), the check the
    intake applies (names, layout, metadata, tables, licenses and atlases; not the images);
-2. finds where each annexed file can be downloaded: the URLs registered in the dataset
-   (`git annex registerurl`, `addurl`, `datalad addurls`), or the OSF node it was uploaded to;
+2. finds where each annexed file can be downloaded: the GIN repository the dataset records
+   as its data source (as `tfmgr add` does), the URLs registered in the dataset
+   (`git annex registerurl`, `addurl`, `datalad addurls`), or the OSF node of a legacy
+   submission;
 3. downloads the files the viewer needs, checks each against its annex key (size and
    checksum), and publishes them to the previews S3 bucket;
 4. builds the site with the [TemplateFlow gallery](https://github.com/templateflow/gallery)
-   (the same profile pages as <https://www.templateflow.org/templates/>), deploys it to
-   GitHub Pages, and comments on each pull request with its preview, anything missing, and
-   what the rules report.
+   (the same profile pages as <https://www.templateflow.org/templates/>) and deploys it to
+   GitHub Pages.
 
-Runs are triggered by the intake pull requests (through a GitHub App), daily, and by hand.
-A run stops early when no proposal changed since the deployed site (`manifest.json`).
+The workflow runs daily and by hand. Intake pull requests do not trigger it:
+`pull_request_target` only runs workflows of the superdataset's default branch, and intake
+pull requests go to its `tpl-intake` branch. A run stops early when no proposal changed
+since the deployed site (`manifest.json`).
+
+### Comments on the pull requests
+
+When `PREVIEW_COMMENTS` is `true`, the GitHub App comments on each intake pull request:
+
+1. **a notice**, the first time a run sees it: where its preview will be published, and
+   that previews are built once a day and go online after a maintainer approves the upload;
+2. **the preview comment**, once its preview is built, then edited in place: the link, the
+   files missing from the preview, and what the rules report;
+3. **a short comment each time a new version of the preview goes online** (a new dataset
+   commit, or files that could not be downloaded before), since an edited comment notifies
+   nobody.
+
+Posting compares with the comments already on the pull request, so a rerun changes nothing,
+and previews built while comments were off are announced once comments are on.
 
 ## Security model
 
@@ -74,8 +92,8 @@ pull requests are deleted by the workflow.
 ### GitHub App and settings
 
 - **A GitHub App** (e.g. "TemplateFlow intake bot"), installed on templateflow/templateflow
-  and templateflow/intake-previews, with permissions Actions: read and write (to dispatch
-  this workflow) and Pull requests: read and write (to comment).
+  and templateflow/intake-previews, with permission Pull requests: read and write (to
+  comment).
 - **This repository:**
   - environment `previews-upload` with required reviewers (the people allowed to approve
     uploads) and deployments limited to the `main` branch;
@@ -84,9 +102,6 @@ pull requests are deleted by the workflow.
   - secrets `INTAKE_APP_KEY`, and `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (the
     organization's, allowed to write the previews bucket);
   - Pages source "GitHub Actions".
-- **templateflow/templateflow:** variable `INTAKE_APP_CLIENT_ID` and secret `INTAKE_APP_KEY`,
-  for its `intake-preview.yml` (or define both once at the organization level, for these two
-  repositories).
 
 ## Local runs
 

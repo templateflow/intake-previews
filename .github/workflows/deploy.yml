@@ -9,21 +9,21 @@
 # Data go to the previews S3 bucket; the site (HTML, JSON, thumbnails) is deployed as a
 # Pages artifact, so nothing is committed and the repository does not grow.
 #
+# Comments on the intake pull requests go through the GitHub App, when PREVIEW_COMMENTS is
+# 'true': the `notice` job tells new pull requests where and when their preview comes, and
+# the `comment` job updates each preview comment and announces each new version online.
+#
 # Variables: PREVIEWS_BUCKET, INTAKE_APP_CLIENT_ID and PREVIEW_COMMENTS ('true' to comment
 # on the pull requests). Secrets: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (the
 # organization's), INTAKE_APP_KEY (the GitHub App's private key).
 
 name: Deploy previews
 
-# templateflow/templateflow's intake-preview.yml dispatches this on intake PR events; the
-# daily run picks up datasets updated without touching their pull request.
+# Daily, and by hand. Intake pull requests do not trigger it: pull_request_target only
+# runs workflows of the superdataset's default branch, and intake PRs go to tpl-intake.
 on:
   workflow_dispatch:
     inputs:
-      pr:
-        description: Intake pull request that triggered the run (for the record)
-        required: false
-        type: string
       force:
         description: Rebuild even if nothing changed
         type: boolean
@@ -58,12 +58,9 @@ jobs:
       id: plan
       env:
         GH_TOKEN: ${{ github.token }}
-        TRIGGER_PR: ${{ inputs.pr }}
         # A push changes the collector or the site: rebuild everything
         FORCE: ${{ (github.event_name == 'push' || inputs.force) && '--force' || '' }}
-      run: |
-        echo "Event: $GITHUB_EVENT_NAME ${TRIGGER_PR:+(intake PR $TRIGGER_PR)}"
-        uv run --no-dev python -m intake plan --out plan.json $FORCE
+      run: uv run --no-dev python -m intake plan --out plan.json $FORCE
     - uses: actions/upload-artifact@v7
       if: steps.plan.outputs.changed == 'true'
       with:
@@ -125,6 +122,26 @@ jobs:
     steps:
     - id: deployment
       uses: actions/deploy-pages@v5
+
+  notice:
+    # Every run: new intake pull requests learn where their preview will be (no credentials
+    # but the App's; it does not wait for the upload's approval)
+    if: vars.PREVIEWS_BUCKET != '' && vars.PREVIEW_COMMENTS == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/create-github-app-token@v3
+      id: app
+      with:
+        client-id: ${{ vars.INTAKE_APP_CLIENT_ID }}
+        private-key: ${{ secrets.INTAKE_APP_KEY }}
+        owner: templateflow
+        repositories: templateflow
+    - name: Tell new intake pull requests where their preview will be
+      env:
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+      # Needs only the standard library
+      run: python3 -m intake notice
 
   comment:
     # Comments go to contributors' pull requests: enabled by the PREVIEW_COMMENTS variable
