@@ -1230,8 +1230,8 @@ wheels = [
 
 [[package]]
 name = "templateflow-gallery"
-version = "0.6.0"
-source = { git = "https://github.com/templateflow/gallery?rev=v0.6.0#4d8bc12d29c7662ebf2064d577fcb7f889ddc09c" }
+version = "0.6.1"
+source = { git = "https://github.com/templateflow/gallery?rev=v0.6.1#0bdcd26b5c3db77e91d96f868996b6ff7088d41e" }
 dependencies = [
     { name = "jinja2" },
     { name = "mkdocs" },
@@ -1266,7 +1266,7 @@ dev = [
 requires-dist = [
     { name = "boto3", specifier = ">=1.35" },
     { name = "mkdocs-material", specifier = ">=9.5" },
-    { name = "templateflow-gallery", extras = ["render"], git = "https://github.com/templateflow/gallery?rev=v0.6.0" },
+    { name = "templateflow-gallery", extras = ["render"], git = "https://github.com/templateflow/gallery?rev=v0.6.1" },
     { name = "tfmanager", git = "https://github.com/templateflow/python-manager.git?rev=26.0.0rc17" },
 ]
 
