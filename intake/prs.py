@@ -8,7 +8,7 @@ import re
 import tomllib
 from dataclasses import asdict, dataclass
 
-from . import SUPERDATASET
+from . import INTAKE_BRANCH, SUPERDATASET
 from .github import api, paginate
 
 LOGGER = logging.getLogger('intake')
@@ -35,6 +35,7 @@ class Submission:
     commit: str | None = None
     annex: str | None = None  # head of the git-annex branch (where data locations are recorded)
     problem: str | None = None  # why it cannot be previewed at all
+    duplicate_of: int | None = None  # the earlier pull request proposing the same template
 
     @property
     def id(self) -> str:
@@ -107,12 +108,47 @@ def _dataset_head(user: str, template: str) -> tuple[str, str, str | None]:
     return branch, commit, annex if annex and _SHA.match(annex) else None
 
 
+def is_intake_pr(pr: dict) -> bool:
+    """Whether a pull request goes to the intake branch (where templates are proposed).
+
+    >>> is_intake_pr({'base': {'ref': 'tpl-intake'}}), is_intake_pr({'base': {'ref': 'master'}})
+    (True, False)
+    """
+    return ((pr.get('base') or {}).get('ref')) == INTAKE_BRANCH
+
+
+def intake_pulls() -> list[dict]:
+    """The open pull requests to the intake branch, oldest first."""
+    pulls = paginate(f'repos/{SUPERDATASET}/pulls', state='open', base=INTAKE_BRANCH)
+    return sorted((p for p in pulls if is_intake_pr(p)), key=lambda p: p['number'])
+
+
+def pr_state(number: int) -> str | None:
+    """``open`` or ``closed`` (merged pull requests are closed), None if unknown.
+
+    Read from the pull request itself (``GET pulls/N``), not from a listing: preview data
+    are deleted only on this answer.
+    """
+    if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+        return None
+    try:
+        state = api(f'repos/{SUPERDATASET}/pulls/{number}').get('state')
+    except Exception as error:  # noqa: BLE001 (unknown: the data are kept)
+        LOGGER.warning('PR #%d: could not read its state: %s', number, error)
+        return None
+    return state if state in ('open', 'closed') else None
+
+
 def open_submissions(only: set[int] | None = None) -> list[Submission]:
-    """Every open intake PR (one per template: the most recent wins)."""
+    """Every open intake PR, sorted by template.
+
+    One pull request per template is previewed, the earliest; later pull requests proposing
+    the same template are returned with ``duplicate_of`` set (and a ``problem``), so that
+    they are listed rather than silently replacing the preview.
+    """
     found: dict[str, Submission] = {}
-    for pr in sorted(
-        paginate(f'repos/{SUPERDATASET}/pulls', state='open'), key=lambda p: p['number']
-    ):
+    duplicates: list[Submission] = []
+    for pr in intake_pulls():
         number = pr['number']
         if only and number not in only:
             continue
@@ -138,12 +174,16 @@ def open_submissions(only: set[int] | None = None) -> list[Submission]:
             LOGGER.warning('PR #%d: %s', number, error)
             sub.problem = f'Could not find the dataset: {error}'
         if template in found:
+            first = found[template].pr
             LOGGER.warning(
-                '%s is proposed by #%d and #%d: using #%d',
-                template,
-                found[template].pr,
-                number,
-                number,
+                '%s is proposed by #%d and #%d: previewing #%d', template, first, number, first
             )
+            sub.duplicate_of = first
+            sub.problem = (
+                f'{template} is also proposed by pull request #{first}, whose preview is shown: '
+                'one of the two pull requests should be closed'
+            )
+            duplicates.append(sub)
+            continue
         found[template] = sub
-    return sorted(found.values(), key=lambda s: s.template.lower())
+    return sorted([*found.values(), *duplicates], key=lambda s: (s.template.lower(), s.pr))

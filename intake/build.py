@@ -11,16 +11,17 @@ import re
 import shutil
 import stat
 import urllib.request
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import tfgallery
 from tfgallery.index import build_index
 from tfgallery.sources import DatasetSource, annex_key_size, valid_path
 
-from . import MARKER, ONLINE_MARKER, PREVIEWS_BUCKET, SITE_URL, __version__
+from . import MARKER, ONLINE_MARKER, PREVIEWS_BUCKET, SITE_URL, SUPERDATASET, __version__
 from .annex import annexed_files, clone, read_annex_branch, resolve_urls
 from .fetch import FetchError, download
-from .prs import Submission, open_submissions
+from .prs import Submission, open_submissions, pr_state
 from .publish import Store, content_type, plan_sync
 from .validation import validate, validator_version
 
@@ -35,6 +36,35 @@ RULES_DOCS = 'https://www.templateflow.org/contributing/validation/'
 MAX_LISTED = 30
 #: Versions a deployed site was built with: when one changes, every preview is rebuilt
 VERSIONS = ('collector', 'gallery', 'validator')
+#: What a preview is built from
+IDENTITY = ('pr', 'commit', 'annex')
+TEMPLATE_NAME = re.compile(r'^tpl-[A-Za-z0-9]+$')
+#: Waits before retrying a preview that could not be built (after 1, 2, 3+ failures)
+BACKOFF = (timedelta(hours=1), timedelta(hours=6), timedelta(hours=24))
+#: Fields of a record that describe a failure (the rest is the previous, working preview)
+FAILURE = ('status', 'error', 'attempts', 'retry_after', 'tried')
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _stamp(when: datetime) -> str:
+    return when.astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _parse_stamp(value) -> datetime | None:
+    """A time written by ``_stamp`` (None if it is not one).
+
+    >>> _parse_stamp('2026-12-16T05:23:00Z').isoformat()
+    '2026-12-16T05:23:00+00:00'
+    >>> _parse_stamp('tomorrow') is None
+    True
+    """
+    try:
+        return datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=UTC)
+    except (TypeError, ValueError):
+        return None
 
 
 def _code(text) -> str:
@@ -184,12 +214,24 @@ def _comment(
     problems: dict[str, str],
     site_url: str,
     validation: dict | None = None,
+    failure: dict | None = None,
 ) -> str:
-    """The PR comment: the preview link, what is missing from it, and the rules report."""
+    """The PR comment: the preview link, what is missing from it, and the rules report.
+
+    ``failure`` (the template's record, when it could not be built) says when it is
+    tried again.
+    """
     code = _code
     lines = [MARKER, f'### Preview of {code(sub.template)}', '']
     if sub.problem:
         lines += [f'The preview could not be built: {code(sub.problem)}', '']
+        if failure and failure.get('retry_after'):
+            n = failure.get('attempts', 1)
+            retry = (
+                f'It is tried again automatically after {failure["retry_after"]} '
+                f'({n} failed attempt{"s" if n != 1 else ""} so far).'
+            )
+            lines += [retry, '']
     else:
         source = f'{sub.user}/{sub.template}@{(sub.commit or "")[:7]}'
         built = f'Built from {code(source)}: {len(available)} files in the preview.'
@@ -230,18 +272,44 @@ def _online(sub: Submission, available: list[str], missing: int, site_url: str) 
     )
 
 
-def _home_page(subs: list[Submission], docs: Path) -> None:
-    """The site's home page, with the submissions that could not be previewed."""
+def _home_page(docs: Path, failed: list[tuple[Submission, dict]], held: dict, dupes) -> None:
+    """The site's home page, with the submissions that are not previewed, and why.
+
+    ``failed``: the submissions that could not be built, with their record; ``held``: the
+    previews whose pull request is no longer listed (kept until it is closed); ``dupes``:
+    pull requests proposing a template that an earlier one proposes.
+    """
     page = docs / 'index.md'
-    failed = [s for s in subs if s.problem]
-    extra = ''
-    if failed:
-        items = '\n'.join(
-            f'<li>{html.escape(s.template)} (<a href="{html.escape(s.pr_url)}">pull request '
-            f'#{s.pr}</a>): {html.escape(s.problem or "")}</li>'
-            for s in failed
+    esc = html.escape
+    items = []
+    for sub, record in failed:
+        retry = record.get('retry_after')
+        when = f' Tried again after {esc(retry)}.' if retry else ''
+        items.append(
+            f'<li>{esc(sub.template)} (<a href="{esc(sub.pr_url)}">pull request #{sub.pr}</a>): '
+            f'{esc((sub.problem or "").rstrip("."))}.{when}</li>'
         )
-        extra = f'\n## Not previewed\n\n<ul>\n{items}\n</ul>\n'
+    for template, record in sorted(held.items()):
+        pr = record.get('pr')
+        link = (
+            f'<a href="https://github.com/{SUPERDATASET}/pull/{pr}">pull request #{pr}</a>'
+            if isinstance(pr, int)
+            else 'no pull request'
+        )
+        items.append(
+            f'<li>{esc(template)} ({link}): no longer listed among the open intake pull '
+            'requests. Its data are kept until the pull request is closed.</li>'
+        )
+    extra = ''
+    if items:
+        extra += '\n## Not previewed\n\n<ul>\n' + '\n'.join(items) + '\n</ul>\n'
+    if dupes:
+        rows = '\n'.join(
+            f'<li>{esc(sub.template)}: <a href="{esc(sub.pr_url)}">pull request #{sub.pr}</a> '
+            f'also proposes it; the preview shows pull request #{sub.duplicate_of}.</li>'
+            for sub in dupes
+        )
+        extra += f'\n## Proposed more than once\n\n<ul>\n{rows}\n</ul>\n'
     page.write_text(page.read_text() + extra)
 
 
@@ -273,24 +341,66 @@ def _thumbnail_sources(index: dict, store: Store, root: Path) -> None:
 def plan(site_url: str = SITE_URL, force: bool = False) -> dict:
     """What a build would do: the open submissions, compared with the deployed site.
 
-    Returns ``{'changed', 'manifest', 'deployed', 'subs', 'summary'}``; ``summary`` is the
-    Markdown a reviewer reads before approving the upload.
+    Returns ``{'changed', 'manifest', 'deployed', 'subs', 'held', 'closed', 'summary'}``.
+    ``manifest`` holds what each preview is built from (the plan a reviewer approves);
+    ``held`` the deployed records of previews whose pull request is no longer listed but
+    not closed either (kept as they are); ``closed`` the previews whose pull request is
+    closed (their data are deleted); ``summary`` is the Markdown a reviewer reads before
+    approving the upload.
     """
+    now = _now()
     subs = open_submissions()
+    previewed = [s for s in subs if not s.duplicate_of]
+    deployed = _deployed_manifest(site_url)
+    before = _records(deployed)
+    # A preview whose pull request is not listed is deleted only once GitHub says, for that
+    # pull request, that it is closed (a listing can miss it, or fail)
+    held, closed = {}, []
+    for template in sorted(set(before) - {s.template for s in previewed}):
+        if pr_state(before[template].get('pr')) == 'closed':
+            closed.append(template)
+        else:
+            held[template] = before[template]
     manifest = {
         'collector': __version__,
         'gallery': tfgallery.__version__,
         'validator': validator_version(),
-        'templates': {s.template: _identity(s) for s in subs},
+        'templates': {
+            **{s.template: _identity(s) for s in previewed},
+            **{t: {k: record.get(k) for k in IDENTITY} for t, record in held.items()},
+        },
+        'duplicates': _duplicates(subs),
     }
-    deployed = _deployed_manifest(site_url)
-    changed = force or not _same_build(deployed, manifest) or bool(_retries(deployed, manifest))
+    changes = {s.template: _change(_identity(s), before.get(s.template), now) for s in previewed}
+    changed = (
+        force
+        or _versions_changed(deployed, manifest)
+        or any(due for due, _ in changes.values())
+        or bool(closed)
+        or (deployed or {}).get('duplicates', {}) != manifest['duplicates']
+    )
     return {
-        'changed': changed,
+        'changed': bool(changed),
         'manifest': manifest,
         'deployed': deployed,
         'subs': subs,
-        'summary': plan_summary(subs, deployed, manifest, changed),
+        'held': held,
+        'closed': closed,
+        'summary': plan_summary(subs, deployed, manifest, changed, changes, held, closed),
+    }
+
+
+def _records(deployed: dict | None) -> dict[str, dict]:
+    """The records of the deployed manifest (only well-formed template names are kept).
+
+    >>> _records({'templates': {'tpl-A': {'pr': 1}, '../x': {}, 'tpl-B': 'odd'}})
+    {'tpl-A': {'pr': 1}}
+    """
+    templates = (deployed or {}).get('templates')
+    return {
+        t: record
+        for t, record in (templates.items() if isinstance(templates, dict) else [])
+        if isinstance(t, str) and TEMPLATE_NAME.match(t) and isinstance(record, dict)
     }
 
 
@@ -299,67 +409,103 @@ def _identity(sub: Submission) -> dict:
     return {'pr': sub.pr, 'commit': sub.commit, 'annex': sub.annex}
 
 
-def _same_build(deployed: dict | None, manifest: dict) -> bool:
-    """Whether the deployed site was built from the same submissions and versions."""
-    if not deployed:
+def _same_identity(a: dict | None, b: dict | None) -> bool:
+    return {k: (a or {}).get(k) for k in IDENTITY} == {k: (b or {}).get(k) for k in IDENTITY}
+
+
+def _duplicates(subs: list[Submission]) -> dict[str, list[int]]:
+    """``{template: [pull requests]}`` of the later pull requests proposing a template."""
+    found: dict[str, list[int]] = {}
+    for sub in subs:
+        if sub.duplicate_of:
+            found.setdefault(sub.template, []).append(sub.pr)
+    return {t: sorted(prs) for t, prs in sorted(found.items())}
+
+
+def _versions_changed(deployed: dict | None, manifest: dict) -> bool:
+    return not deployed or any(deployed.get(k) != manifest[k] for k in VERSIONS)
+
+
+def _same_build(approved: dict | None, manifest: dict) -> bool:
+    """Whether ``approved`` (a plan) and ``manifest`` build the same previews."""
+    if not approved or _versions_changed(approved, manifest):
         return False
-    if any(deployed.get(k) != manifest[k] for k in VERSIONS):
-        return False
-    before = deployed.get('templates', {})
-    keys = ('pr', 'commit', 'annex')
-    return set(before) == set(manifest['templates']) and all(
-        {k: before[t].get(k) for k in keys} == {k: ident.get(k) for k in keys}
-        for t, ident in manifest['templates'].items()
+    before = approved.get('templates', {})
+    return (
+        set(before) == set(manifest['templates'])
+        and all(_same_identity(before[t], ident) for t, ident in manifest['templates'].items())
+        and approved.get('duplicates', {}) == manifest.get('duplicates', {})
     )
 
 
-def _retries(deployed: dict | None, manifest: dict) -> dict[str, int]:
-    """Open submissions whose deployed preview misses files (downloads to retry)."""
-    before = (deployed or {}).get('templates', {})
-    return {
-        t: before[t]['missing']
-        for t in manifest['templates']
-        if isinstance(before.get(t, {}).get('missing'), int) and before[t]['missing'] > 0
-    }
+def _change(ident: dict, old: dict | None, now: datetime) -> tuple[bool, str]:
+    """Whether a preview is due to be built, and why (for the plan).
+
+    ``old`` is the deployed record: a preview that could not be built is retried once its
+    wait is over, or as soon as its pull request or dataset changes.
+    """
+    if not old:
+        return True, 'new'
+    if old.get('status') == 'failed':
+        attempts = old.get('attempts', 1)
+        failed = f'failed {attempts} time{"s" if attempts != 1 else ""}'
+        if not _same_identity(old.get('tried'), ident):
+            return True, f'{failed}, changed since: retry'
+        retry = _parse_stamp(old.get('retry_after'))
+        if retry and now < retry:
+            return False, f'{failed}, next retry after {old["retry_after"]}'
+        return True, f'{failed}: retry'
+    if old.get('commit') != ident['commit']:
+        was = old.get('commit') or ''
+        return True, f'updated (was {was[:7]})' if was else 'updated'
+    if old.get('pr') != ident['pr']:
+        return True, f'now proposed by #{ident["pr"]}'
+    if old.get('annex') != ident['annex']:
+        return True, 'data locations updated (git-annex branch)'
+    missing = old.get('missing')
+    if isinstance(missing, int) and missing > 0:
+        return True, f'retry {missing} files that could not be downloaded'
+    return False, 'unchanged'
 
 
 def plan_summary(
-    subs: list[Submission], deployed: dict | None, manifest: dict, changed: bool
+    subs: list[Submission],
+    deployed: dict | None,
+    manifest: dict,
+    changed: bool,
+    changes: dict[str, tuple[bool, str]] | None = None,
+    held: dict | None = None,
+    closed: list[str] | None = None,
 ) -> str:
     """The plan in Markdown (only validated identifiers, logins and commits appear in it)."""
-    before = (deployed or {}).get('templates', {})
     lines = ['## Intake previews: plan', '']
     if not changed:
         return '\n'.join(
             [*lines, 'Nothing changed since the deployed site: nothing to upload.', '']
         )
     lines += ['| Template | Pull request | Dataset | Change |', '|---|---|---|---|']
-    retries = _retries(deployed, manifest)
     for sub in subs:
-        old = before.get(sub.template, {})
         commit = (sub.commit or '')[:7]
-        if sub.problem:
-            change = 'cannot be previewed (see the run log)'
-        elif not old.get('commit'):
-            change = 'new'
-        elif old['commit'] != sub.commit:
-            change = f'updated (was {old["commit"][:7]})'
-        elif old.get('annex') != sub.annex:
-            change = 'data locations updated (git-annex branch)'
-        elif sub.template in retries:
-            change = f'retry {retries[sub.template]} files that could not be downloaded'
-        else:
-            change = 'unchanged'
+        _, change = (changes or {}).get(sub.template, (True, ''))
+        if sub.duplicate_of:
+            change = f'not previewed: #{sub.duplicate_of} proposes it too'
+        elif sub.problem:
+            change = f'cannot be previewed (see the run log); {change}'
         dataset = f'`{sub.user}/{sub.template}@{commit}`' if sub.user else '-'
         lines.append(f'| `{sub.template}` | [#{sub.pr}]({sub.pr_url}) | {dataset} | {change} |')
-    gone = sorted(set(before) - set(manifest['templates']))
-    if gone:
+    if held:
+        lines += [
+            '',
+            'Pull requests not listed but not closed (their previews are kept as they are): '
+            + ', '.join(f'`{t}`' for t in sorted(held)),
+        ]
+    if closed:
         lines += [
             '',
             'Pull requests closed or merged (their preview data are deleted): '
-            + ', '.join(f'`{t}`' for t in gone),
+            + ', '.join(f'`{t}`' for t in closed),
         ]
-    if any((deployed or {}).get(k) != manifest[k] for k in VERSIONS):
+    if _versions_changed(deployed, manifest):
         rebuilt = (
             f'Collector {manifest["collector"]}, gallery {manifest["gallery"]}, '
             f'validator {manifest["validator"]}'
@@ -375,6 +521,27 @@ def plan_summary(
 
 class PlanChanged(RuntimeError):
     """The submissions changed between the approved plan and the upload."""
+
+
+def _failed(old: dict | None, sub: Submission, error: str, now: datetime) -> dict:
+    """The record of a preview that could not be built: the previous one, marked failed.
+
+    The previous record (what the published data were built from) is kept, so that the
+    data stay and the preview is retried: after 1, 6, then every 24 hours.
+    """
+    record = {k: v for k, v in (old or {}).items() if k not in FAILURE}
+    attempts = (old or {}).get('attempts', 0) if (old or {}).get('status') == 'failed' else 0
+    attempts = (attempts if isinstance(attempts, int) else 0) + 1
+    wait = BACKOFF[min(attempts, len(BACKOFF)) - 1]
+    record.update(
+        pr=sub.pr,
+        status='failed',
+        error=error[:300],
+        attempts=attempts,
+        retry_after=_stamp(now + wait),
+        tried=_identity(sub),
+    )
+    return record
 
 
 def build(
@@ -393,6 +560,11 @@ def build(
 
     With ``approved`` (the manifest of the plan a reviewer approved), the build refuses to
     run if the submissions changed since: nothing is uploaded that was not reviewed.
+
+    A submission that cannot be built (its dataset cannot be found or cloned, or its data
+    cannot be published) keeps its published data and its previous record, marked
+    ``failed``; it is retried after a wait (``BACKOFF``), or as soon as it changes. Data
+    are deleted only for pull requests that GitHub says are closed.
     """
     from mkdocs.commands.build import build as mkdocs_build
     from mkdocs.config import load_config
@@ -409,31 +581,58 @@ def build(
         LOGGER.warning('Nothing changed since the deployed site')
         return {'changed': False, 'comments': []}
 
+    now = _now()
+    before = _records(current['deployed'])
     work.mkdir(parents=True, exist_ok=True)
     clones = work / 'clones'
     shutil.rmtree(clones, ignore_errors=True)
     clones.mkdir()
     available: dict[str, list[str]] = {}
     review: dict[str, dict] = {}
+    records: dict[str, dict] = dict(current['held'])
+    failed: list[tuple[Submission, dict]] = []
     comments = []
     for sub in subs:
+        if sub.duplicate_of:
+            comments.append(
+                {'pr': sub.pr, 'body': _comment(sub, [], {}, site_url), 'online': None}
+            )
+            continue
+        old = before.get(sub.template)
+        due, _ = _change(_identity(sub), old, now)
+        if old and old.get('status') == 'failed' and not due and not force:
+            # Still waiting before the next attempt: the record and the data stay as they are
+            sub.problem = sub.problem or old.get('error') or 'could not be built'
+            records[sub.template] = old
+            failed.append((sub, old))
+            body = _comment(sub, [], {}, site_url, failure=old)
+            comments.append({'pr': sub.pr, 'body': body, 'online': None})
+            continue
+        dest = clones / sub.template
         problems: dict[str, str] = {}
         files: list[str] = []
         validation = None
-        if not sub.problem:
-            dest = clones / sub.template
-            try:
-                commit = clone(sub.repo, sub.branch, dest)
-                if commit != sub.commit:
-                    LOGGER.warning('%s moved to %s while building', sub.template, commit)
-                    sub.commit = commit
-                validation = validate(dest)
-                files, problems = publish_template(sub, dest, store, work, max_file, max_template)
-                available[sub.template] = files
-            except Exception as error:
+        try:
+            if sub.problem:
+                raise _NotFound(sub.problem)
+            commit = clone(sub.repo, sub.branch, dest)
+            if commit != sub.commit:
+                LOGGER.warning('%s moved to %s while building', sub.template, commit)
+                sub.commit = commit
+            files, problems = publish_template(sub, dest, store, work, max_file, max_template)
+            validation = validate(dest)
+        except Exception as error:
+            if not isinstance(error, _NotFound):
                 LOGGER.exception('%s: could not be previewed', sub.template)
                 sub.problem = f'{type(error).__name__}: {error}'[:300]
-                shutil.rmtree(dest, ignore_errors=True)
+            shutil.rmtree(dest, ignore_errors=True)
+            record = _failed(old, sub, sub.problem, now)
+            records[sub.template] = record
+            failed.append((sub, record))
+            body = _comment(sub, [], {}, site_url, failure=record)
+            comments.append({'pr': sub.pr, 'body': body, 'online': None})
+            continue
+        available[sub.template] = files
         review[sub.template] = {
             'pr': sub.pr,
             'pr_url': sub.pr_url,
@@ -456,13 +655,15 @@ def build(
             }
         )
         # Files that could not be downloaded are retried by the next runs
-        manifest['templates'][sub.template] = {**_identity(sub), 'missing': missing}
+        records[sub.template] = {**_identity(sub), 'missing': missing, 'status': 'ok'}
 
-    # Previews of pull requests that were closed or merged
-    for template in store.templates():
-        if template not in available:
-            LOGGER.warning('Removing the preview data of %s', template)
-            store.drop(template)
+    # Previews of pull requests that GitHub says are closed (or merged)
+    for template in current['closed']:
+        LOGGER.warning('Removing the preview data of %s (pull request closed)', template)
+        store.drop(template)
+    orphans = sorted(set(store.templates()) - set(records) - set(current['closed']))
+    if orphans:
+        LOGGER.warning('Data without a known pull request (kept): %s', ', '.join(orphans))
 
     # The gallery: index, thumbnails, mkdocs
     project = work / 'project'
@@ -475,9 +676,15 @@ def build(
     shutil.rmtree(thumb_sources, ignore_errors=True)
     _thumbnail_sources(index, store, thumb_sources)
     render_thumbnails(data / 'templates.json', data / 'thumbs', local_root=thumb_sources)
-    _home_page(subs, project / 'docs')
+    dupes = [s for s in subs if s.duplicate_of]
+    _home_page(project / 'docs', failed, current['held'], dupes)
     shutil.rmtree(site, ignore_errors=True)
     config = load_config(str(project / 'mkdocs.yml'), site_dir=str(site.resolve()), strict=True)
     mkdocs_build(config)
-    (site / 'manifest.json').write_text(json.dumps(manifest, indent=1, sort_keys=True) + '\n')
+    deployed = {**manifest, 'templates': dict(sorted(records.items()))}
+    (site / 'manifest.json').write_text(json.dumps(deployed, indent=1, sort_keys=True) + '\n')
     return {'changed': True, 'comments': comments}
+
+
+class _NotFound(Exception):
+    """The submission's dataset could not be found (``Submission.problem`` says why)."""

@@ -246,13 +246,15 @@ def test_plan_summary_and_approval(monkeypatch, tmp_path):
         },
     }
     monkeypatch.setattr(build, '_deployed_manifest', lambda url: deployed)
+    monkeypatch.setattr(build, 'pr_state', {5: 'closed'}.get)
     result = build.plan('https://site')
     assert result['changed']
     assert (
         '| `tpl-Sub` | [#7](https://github.com/templateflow/templateflow/pull/7) | '
         '`someone/tpl-Sub@ccccccc` | updated (was bbbbbbb) |' in result['summary']
     )
-    assert '`tpl-Gone`' in result['summary']
+    assert 'closed or merged (their preview data are deleted): `tpl-Gone`' in result['summary']
+    assert result['closed'] == ['tpl-Gone']
     assert 's3://templateflow-previews' in result['summary']
 
     # A plan approved before the dataset moved again is refused: nothing is uploaded
@@ -289,6 +291,7 @@ def test_plan_retries_incomplete_previews_and_follows_the_annex_branch(monkeypat
         annex='a' * 40,
     )
     monkeypatch.setattr(build, 'open_submissions', lambda: [sub])
+    monkeypatch.setattr(build, 'pr_state', lambda pr: 'open')
     versions = {
         'collector': build.__version__,
         'gallery': build.tfgallery.__version__,

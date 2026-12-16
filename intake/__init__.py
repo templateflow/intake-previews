@@ -14,6 +14,8 @@ downloads only go to public https hosts, and every file must match its checksum.
 __version__ = '0.3.0'
 
 SUPERDATASET = 'templateflow/templateflow'
+#: The branch of the superdataset intake pull requests go to
+INTAKE_BRANCH = 'tpl-intake'
 SITE_URL = 'https://www.templateflow.org/intake-previews'
 #: The only bucket the collector ever writes to (credentials may reach others)
 PREVIEWS_BUCKET = 'templateflow-previews'

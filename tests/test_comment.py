@@ -4,9 +4,11 @@ import json
 
 import pytest
 
-from intake import MARKER, NOTICE_MARKER, ONLINE_MARKER, comment
+from intake import MARKER, NOTICE_MARKER, ONLINE_MARKER, comment, prs
 from intake.build import _online
 from intake.prs import Submission
+
+BOT = 'templateflow-intake[bot]'
 
 
 class FakeGitHub:
@@ -18,12 +20,17 @@ class FakeGitHub:
         self.comments = {}
         self.calls = []
 
-    def pr(self, number, files, comments=()):
-        self.pulls.append({'number': number})
+    def pr(self, number, files, comments=(), base='tpl-intake'):
+        self.pulls.append({'number': number, 'base': {'ref': base}})
         self.files[number] = [{'filename': f, 'status': 'added'} for f in files]
         self.comments[number] = [
-            {'id': 100 * number + i, 'body': body, 'user': {'type': kind}, 'html_url': f'c{i}'}
-            for i, (kind, body) in enumerate(comments)
+            {
+                'id': 100 * number + i,
+                'body': body,
+                'user': {'login': login, 'type': 'User' if '[bot]' not in login else 'Bot'},
+                'html_url': f'c{i}',
+            }
+            for i, (login, body) in enumerate(comments)
         ]
 
     def paginate(self, path, **params):
@@ -41,7 +48,7 @@ class FakeGitHub:
             item = {
                 'id': len(self.calls),
                 'body': body['body'],
-                'user': {'type': 'Bot'},
+                'user': {'login': BOT, 'type': 'Bot'},
                 'html_url': f'new{len(self.calls)}',
             }
             self.comments[number].append(item)
@@ -58,19 +65,24 @@ class FakeGitHub:
 def github(monkeypatch):
     fake = FakeGitHub()
     monkeypatch.setattr(comment, 'paginate', fake.paginate)
+    monkeypatch.setattr(prs, 'paginate', fake.paginate)
     monkeypatch.setattr(comment, 'api', fake.api)
+    monkeypatch.setenv('INTAKE_APP_SLUG', 'templateflow-intake')
     return fake
 
 
 def test_notice_once_per_intake_pr(github):
     github.pr(1, ['tpl-Foo.toml'])
-    github.pr(2, ['tpl-Bar.toml'], [('Bot', f'{MARKER}\nPreview')])
+    github.pr(2, ['tpl-Bar.toml'], [(BOT, f'{MARKER}\nPreview')])
     github.pr(3, ['README.md'])
-    github.pr(4, ['tpl-Baz.toml'], [('User', f'{NOTICE_MARKER} quoted by a person')])
+    github.pr(4, ['tpl-Baz.toml'], [('someone', f'{NOTICE_MARKER} quoted by a person')])
+    github.pr(5, ['tpl-Qux.toml'], [('other-app[bot]', f'{NOTICE_MARKER} another app')])
+    github.pr(6, ['tpl-Quux.toml'], base='master')
     comment.notify_all('https://example.org/previews')
     posted = [(path, body) for method, path, body in github.calls if method == 'POST']
-    # PR 2 has a preview comment, PR 3 is not an intake PR; a person's comment is not the bot's
-    assert [path.split('/')[-2] for path, _ in posted] == ['1', '4']
+    # PR 2 has a preview comment, PR 3 is not an intake PR, PR 6 does not go to tpl-intake;
+    # comments by a person or by another app are not the App's
+    assert [path.split('/')[-2] for path, _ in posted] == ['1', '4', '5']
     assert '**https://example.org/previews/templates/Foo/**' in posted[0][1]
     github.calls.clear()
     comment.notify_all('https://example.org/previews')
@@ -105,7 +117,7 @@ def test_online_comment_versions():
 
 
 def test_post_all_changes_only_what_differs(github, tmp_path):
-    github.pr(1, ['tpl-Foo.toml'], [('Bot', f'{NOTICE_MARKER}\nNotice')])
+    github.pr(1, ['tpl-Foo.toml'], [(BOT, f'{NOTICE_MARKER}\nNotice')])
     online = _online(_submission(), ['x'], 0, 'https://example.org/p')
     path = tmp_path / 'comments.json'
     path.write_text(json.dumps([{'pr': 1, 'body': f'{MARKER}\nv1', 'online': online}]))
@@ -135,3 +147,29 @@ def test_not_built_is_not_announced(github, tmp_path):
     path.write_text(json.dumps([{'pr': 1, 'body': f'{MARKER}\nfailed', 'online': None}]))
     comment.post_all(path)
     assert [m for m, *_ in github.calls] == ['POST']
+
+
+def test_comments_need_the_app_login(github, tmp_path, monkeypatch):
+    """Without the App's slug, its comments cannot be told apart: nothing is posted."""
+    github.pr(1, ['tpl-Foo.toml'])
+    monkeypatch.delenv('INTAKE_APP_SLUG')
+    path = tmp_path / 'comments.json'
+    path.write_text(json.dumps([{'pr': 1, 'body': f'{MARKER}\nv1', 'online': None}]))
+    with pytest.raises(RuntimeError, match='INTAKE_APP_SLUG'):
+        comment.post_all(path)
+    with pytest.raises(RuntimeError, match='INTAKE_APP_SLUG'):
+        comment.notify_all('https://example.org/previews')
+    monkeypatch.setenv('INTAKE_APP_SLUG', 'Bad Slug[bot]')
+    with pytest.raises(RuntimeError, match='INTAKE_APP_SLUG'):
+        comment.post_all(path)
+    assert github.calls == []
+
+
+def test_another_apps_marker_is_not_edited(github, tmp_path):
+    """A comment with the marker by another app (or a person) is never edited."""
+    github.pr(1, ['tpl-Foo.toml'], [('other-app[bot]', f'{MARKER}\nspoofed')])
+    path = tmp_path / 'comments.json'
+    path.write_text(json.dumps([{'pr': 1, 'body': f'{MARKER}\nv1', 'online': None}]))
+    comment.post_all(path)
+    assert [m for m, *_ in github.calls] == ['POST']
+    assert github.comments[1][0]['body'] == f'{MARKER}\nspoofed'

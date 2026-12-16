@@ -4,9 +4,9 @@ Previews of the templates proposed to the [TemplateFlow Archive](https://www.tem
 published at <https://www.templateflow.org/intake-previews/> while they are under review.
 
 A template is proposed with a pull request on
-[templateflow/templateflow](https://github.com/templateflow/templateflow/pulls) that adds
-`tpl-<ID>.toml`, naming the contributor's DataLad dataset (`github.com/<user>/tpl-<ID>`).
-For every open proposal, this repository's workflow:
+[templateflow/templateflow](https://github.com/templateflow/templateflow/pulls), to its
+`tpl-intake` branch, that adds `tpl-<ID>.toml`, naming the contributor's DataLad dataset
+(`github.com/<user>/tpl-<ID>`). For every open proposal, this repository's workflow:
 
 1. clones the dataset with git (without its annexed content), and checks it against the
    TemplateFlow rules with `tfmgr validate --mode strict`
@@ -27,6 +27,23 @@ The workflow runs daily and by hand. Intake pull requests do not trigger it:
 pull requests go to its `tpl-intake` branch. A run stops early when no proposal changed
 since the deployed site (`manifest.json`).
 
+One pull request per template is previewed: the earliest. A later pull request proposing
+the same template is listed on the home page ("Proposed more than once"), and its comment
+says so, until one of the two is closed.
+
+### When a preview cannot be built
+
+A preview that cannot be built (its dataset cannot be found or cloned, or its data cannot
+be published) keeps its published data and the record of what they were built from
+(`manifest.json`), marked `failed` with the error and the number of attempts. It is listed
+on the home page ("Not previewed"), and it is tried again after 1 hour, then 6 hours, then
+every 24 hours, or as soon as its pull request or dataset changes. Files that could not be
+downloaded are tried again by every run.
+
+Preview data are deleted only when GitHub says, for that pull request (`GET pulls/N`), that
+it is closed or merged. A preview whose pull request is no longer listed (for example,
+moved to another branch) is kept as it is meanwhile.
+
 ### Comments on the pull requests
 
 When `PREVIEW_COMMENTS` is `true`, the GitHub App comments on each intake pull request:
@@ -40,7 +57,10 @@ When `PREVIEW_COMMENTS` is `true`, the GitHub App comments on each intake pull r
    nobody.
 
 Posting compares with the comments already on the pull request, so a rerun changes nothing,
-and previews built while comments were off are announced once comments are on.
+and previews built while comments were off are announced once comments are on. The App's
+comments are recognized by its login (`<app-slug>[bot]`, which the workflow passes as
+`INTAKE_APP_SLUG`) and by their markers: comments by people or by other apps are never
+edited.
 
 ## Security model
 
