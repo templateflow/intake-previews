@@ -12,6 +12,7 @@
 # Comments on the intake pull requests go through the GitHub App, when PREVIEW_COMMENTS is
 # 'true': the `notice` job tells new pull requests where and when their preview comes, and
 # the `comment` job updates each preview comment and announces each new version online.
+# The App's own comments are recognized by its login (<app-slug>[bot], from the token step).
 #
 # Variables: PREVIEWS_BUCKET, INTAKE_APP_CLIENT_ID and PREVIEW_COMMENTS ('true' to comment
 # on the pull requests). Secrets: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (the
@@ -140,6 +141,8 @@ jobs:
     - name: Tell new intake pull requests where their preview will be
       env:
         GH_TOKEN: ${{ steps.app.outputs.token }}
+        # The App's comments are recognized by its login, <app-slug>[bot]
+        INTAKE_APP_SLUG: ${{ steps.app.outputs.app-slug }}
       # Needs only the standard library
       run: python3 -m intake notice
 
@@ -163,5 +166,6 @@ jobs:
     - name: Comment on the pull requests
       env:
         GH_TOKEN: ${{ steps.app.outputs.token }}
+        INTAKE_APP_SLUG: ${{ steps.app.outputs.app-slug }}
       # The comment step needs only the standard library
       run: python3 -m intake comment comments.json
