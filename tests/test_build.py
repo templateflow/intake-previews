@@ -16,12 +16,13 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from fixtures import DATA_URL, TEMPLATE, make_dataset
 
-from intake import MARKER, SUPERDATASET, build, prs
+from intake import MARKER, SUPERDATASET, build, prs, validation
 from intake.fetch import FetchError
 from intake.publish import DirStore
 
 T0 = datetime(2026, 12, 16, 5, 23, tzinfo=UTC)
 PR = 7
+RUN = 'https://github.com/templateflow/intake-previews/actions/runs/{}'
 TOML = '[github]\nuser = "someone"\n'
 
 
@@ -80,6 +81,8 @@ class World:
         self.now = T0
         self.clone_error = None
         self.downloads = []
+        self.unreachable = set()  # keys whose URL fails
+        self.run = 0
         monkeypatch.setattr(prs, 'api', self.github.api)
         monkeypatch.setattr(prs, 'paginate', self.github.paginate)
         monkeypatch.setattr(build, 'clone', self.clone)
@@ -98,6 +101,8 @@ class World:
     def download(self, urls, key, dest, max_bytes, guesses=frozenset()):
         if f'{DATA_URL}/{key}' not in urls:
             raise FetchError('no public URL is registered for it')
+        if key in self.unreachable:
+            raise FetchError('HTTP 404 from data.example.org')
         self.downloads.append(key)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(self.dataset.content[key])
@@ -111,7 +116,15 @@ class World:
         return self.manifest()['templates'][TEMPLATE]
 
     def build(self, **kwargs):
-        return build.build(self.site, self.work, self.store, 'https://data.example.org', **kwargs)
+        self.run += 1
+        return build.build(
+            self.site,
+            self.work,
+            self.store,
+            'https://data.example.org',
+            report_url=RUN.format(self.run),
+            **kwargs,
+        )
 
     def stored(self):
         root = self.store.root / TEMPLATE
@@ -289,3 +302,113 @@ def test_only_tpl_intake_and_duplicates_listed(world):
     # A new duplicate changes the site
     world.github.open[12] = 'tpl-Fixture.toml'
     assert build.plan()['changed']
+
+
+def test_validation_report_mark_and_link(world):
+    result = world.build()
+    checked = world.record()['validation']
+    assert checked['status'] == 'pass'
+    assert (checked['errors'], checked['warnings'], checked['not_checked']) == (0, 0, 0)
+    assert checked['report_url'] == RUN.format(1)
+    assert checked['level'] == 'content'
+    assert checked['validated'] == '2026-12-16T05:23:00Z'
+    # The run summary: one section per template validated
+    report = result['report']
+    assert report.startswith('## Validation of the submissions')
+    assert f'### tpl-Fixture: [pull request #{PR}]' in report
+    assert '**Validation passed**' in report
+    # The comment: the mark and the link
+    (comment,) = result['comments']
+    assert (
+        f'**Validation passed**: no errors, 0 warnings ([full report]({RUN.format(1)}))'
+        in (comment['body'])
+    )
+    # The gallery gets the mark and the link (earlier galleries read the counts)
+    index = json.loads((world.work / 'project' / 'gallery-data' / 'templates.json').read_text())
+    (record,) = index['templates']
+    assert record['review']['validation']['summary'] == {'error': 0, 'warning': 0, 'info': 0}
+    # Verified downloads are deleted once the template is validated
+    assert not (world.work / 'downloads' / TEMPLATE).exists()
+
+
+def test_content_is_checked_on_verified_downloads(world):
+    import numpy as np
+    from fixtures import nifti
+
+    # A mask off the grid of its res block (TF701), and an image that cannot be downloaded
+    world.dataset.add_image(
+        'tpl-Fixture_res-1_desc-brain_mask.nii.gz', nifti(np.ones((9, 8, 8), dtype='uint8'))
+    )
+    t2w = np.arange(2, 1026, 2, dtype='int16').reshape((8, 8, 8))
+    world.dataset.add_image('tpl-Fixture_res-1_T2w.nii.gz', nifti(t2w))
+    world.unreachable.add(world.dataset.keys['tpl-Fixture_res-1_T2w.nii.gz'])
+    result = world.build()
+    checked = world.record()['validation']
+    assert checked['status'] == 'fail'
+    assert checked['errors'] >= 1
+    assert checked['not_checked'] == 1
+    report = result['report']
+    assert 'TF701' in report
+    assert 'grid-mismatch' in report
+    assert '`tpl-Fixture_res-1_desc-brain_mask.nii.gz`' in report
+    assert '| `tpl-Fixture_res-1_T2w.nii.gz` | `HTTP 404 from data.example.org` |' in report
+    # Rules are explained (what they check and how to fix them)
+    assert 'How to fix it' in report
+    (comment,) = result['comments']
+    assert ':x: **' in comment['body']
+    assert '1 image not checked (the report says why)' in comment['body']
+
+
+def test_validation_is_reused_until_something_changes(world):
+    world.build()
+    first = world.record()['validation']
+
+    # Rebuilt for another reason: the validation stays, with its link
+    world.downloads.clear()
+    result = world.build(force=True)
+    assert world.record()['validation'] == first
+    assert result['report'] == ''
+
+    # A new commit: validated again, its published images read back from the store
+    world.dataset.write('CHANGES', '2.0.1\n\n  * A fix.\n')
+    world.now = T0 + timedelta(days=1)
+    result = world.build()
+    assert world.downloads == []
+    checked = world.record()['validation']
+    assert checked['report_url'] == RUN.format(3)
+    assert (checked['status'], checked['not_checked']) == ('pass', 0)
+    assert TEMPLATE in result['report']
+
+    # A published copy that no longer matches its key is not opened
+    (world.store.root / TEMPLATE / 'tpl-Fixture_res-1_T1w.nii.gz').write_bytes(b'corrupt')
+    world.dataset.write('CHANGES', '2.0.2\n\n  * Another fix.\n')
+    result = world.build()
+    assert world.record()['validation']['not_checked'] == 1
+    assert 'its published copy could not be read back and verified' in result['report']
+
+
+def test_reports_are_renewed_before_they_expire(world):
+    world.build()
+    world.now = T0 + timedelta(days=79)
+    assert not build.plan()['changed']
+    world.now = T0 + timedelta(days=81)
+    plan = build.plan()
+    assert plan['changed']
+    assert 'validate again (report older than 80 days)' in plan['summary']
+    world.build()
+    checked = world.record()['validation']
+    assert checked['validated'] == '2027-03-07T05:23:00Z'
+    assert checked['report_url'] == RUN.format(2)
+    assert not build.plan()['changed']
+
+
+def test_large_images_are_not_opened(world, monkeypatch):
+    # The T1w image declares 1024 bytes of voxel data (int16), the mask 512 (uint8)
+    monkeypatch.setattr(validation, 'MAX_IMAGE', 600)
+    result = world.build()
+    checked = world.record()['validation']
+    assert checked['not_checked'] == 1
+    assert (
+        '| `tpl-Fixture_res-1_T1w.nii.gz` | `its header declares 0.0 GB of voxel data'
+        in (result['report'])
+    )

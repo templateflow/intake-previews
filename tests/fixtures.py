@@ -25,7 +25,7 @@ GIN = 'https://gin.g-node.org/someone/tpl-Fixture'
 README = (
     '# tpl-Fixture\n\n'
     'A template made for the tests of the intake previews: a T1-weighted average and a '
-    'brain mask on a grid of four by four by four voxels of one millimeter, centred on the '
+    'brain mask on a grid of eight by eight by eight voxels of one millimeter, centred on the '
     'origin. Its images are annexed: the clone has their keys, and a fake downloader serves '
     'their content from the URLs recorded in the git-annex branch.\n'
 )
@@ -40,22 +40,22 @@ DESCRIPTION = {
     'License': 'CC0-1.0',
     'ReferencesAndLinks': ['https://doi.org/10.1038/s41592-022-01681-2'],
     'Species': 'Homo sapiens',
-    'res': {'1': {'origin': [-2.0, -2.0, -2.0], 'shape': [4, 4, 4], 'zooms': [1.0, 1.0, 1.0]}},
+    'res': {'1': {'origin': [-4.0, -4.0, -4.0], 'shape': [8, 8, 8], 'zooms': [1.0, 1.0, 1.0]}},
 }
 
 
 def nifti(data=None) -> bytes:
     """A small gzipped NIfTI image, RAS, 1 mm, on the grid of the ``res-1`` block.
 
-    ``data`` defaults to a 4x4x4 int16 image with a few distinct values.
+    ``data`` defaults to an 8x8x8 int16 image with 512 distinct values.
     """
     import nibabel as nb
     import numpy as np
 
     if data is None:
-        data = (np.arange(64).reshape((4, 4, 4)) % 7 + 1).astype('int16')
+        data = np.arange(1, 513, dtype='int16').reshape((8, 8, 8))
     affine = np.diag([1.0, 1.0, 1.0, 1.0])
-    affine[:3, 3] = -2.0
+    affine[:3, 3] = -4.0
     img = nb.Nifti1Image(data, affine)
     img.header.set_xyzt_units('mm')
     img.set_qform(affine, code=1)
@@ -69,8 +69,8 @@ def mask() -> bytes:
     """A brain mask (uint8) for the same grid."""
     import numpy as np
 
-    data = np.zeros((4, 4, 4), dtype='uint8')
-    data[1:3, 1:3, 1:3] = 1
+    data = np.zeros((8, 8, 8), dtype='uint8')
+    data[2:6, 2:6, 2:6] = 1
     return nifti(data)
 
 

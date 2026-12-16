@@ -20,10 +20,19 @@ from tfgallery.sources import DatasetSource, annex_key_size, valid_path
 
 from . import MARKER, ONLINE_MARKER, PREVIEWS_BUCKET, SITE_URL, SUPERDATASET, __version__
 from .annex import annexed_files, clone, read_annex_branch, resolve_urls
-from .fetch import FetchError, download
+from .fetch import FetchError, download, verify
 from .prs import Submission, open_submissions, pr_state
 from .publish import Store, content_type, plan_sync
-from .validation import validate, validator_version
+from .validation import (
+    REPORT_URL,
+    RULES_DOCS,
+    is_image,
+    report,
+    summary_page,
+    validate,
+    validator_version,
+)
+from .validation import record as validation_record
 
 LOGGER = logging.getLogger('intake')
 MAX_FILE = 2 * 1000**3
@@ -31,9 +40,6 @@ MAX_TEMPLATE = 5 * 1000**3
 #: Thumbnails are not rendered from images larger than this once decompressed
 MAX_THUMB_SOURCE = 1000**3
 NOT_NEEDED = 'not needed by the viewer'
-RULES_DOCS = 'https://www.templateflow.org/contributing/validation/'
-#: Issues listed in a PR comment (the table counts all of them)
-MAX_LISTED = 30
 #: Versions a deployed site was built with: when one changes, every preview is rebuilt
 VERSIONS = ('collector', 'gallery', 'validator')
 #: What a preview is built from
@@ -43,6 +49,10 @@ TEMPLATE_NAME = re.compile(r'^tpl-[A-Za-z0-9]+$')
 BACKOFF = (timedelta(hours=1), timedelta(hours=6), timedelta(hours=24))
 #: Fields of a record that describe a failure (the rest is the previous, working preview)
 FAILURE = ('status', 'error', 'attempts', 'retry_after', 'tried')
+#: Run summaries (the reports) expire after 90 days: previews are validated again before
+REPORT_MAX_AGE = timedelta(days=80)
+#: What the gallery shows of a validation (the page's mark and link)
+GALLERY_VALIDATION = ('status', 'errors', 'warnings', 'report_url', 'ruleset', 'mode', 'summary')
 
 
 def _now() -> datetime:
@@ -103,8 +113,14 @@ def publish_template(
     work: Path,
     max_file: int = MAX_FILE,
     max_template: int = MAX_TEMPLATE,
+    downloads: dict[str, Path] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    """Copy a submission's previewable files to the store. Returns (available, problems)."""
+    """Copy a submission's previewable files to the store. Returns (available, problems).
+
+    The files downloaded (each verified against its annex key) stay in
+    ``<work>/downloads/<template>/``, listed in ``downloads`` (path: local copy), for the
+    content checks; the caller deletes them.
+    """
     template = sub.template
     annexed = annexed_files(dest, template)
     tracked = _tracked_files(dest, template, annexed)
@@ -133,20 +149,23 @@ def publish_template(
         else ({}, frozenset())
     )
     published = {rel: ident for rel, ident in current.items() if wanted.get(rel) == ident}
-    downloads = work / 'downloads' / template
+    folder = work / 'downloads' / template
+    shutil.rmtree(folder, ignore_errors=True)
     for rel in upload:
         if rel in tracked:
             store.put(template, rel, tracked[rel], wanted[rel])
             published[rel] = wanted[rel]
             continue
         key = annexed[rel]
-        local = downloads / rel
+        local = folder / rel
         try:
             download(urls.get(key, []), key, local, max_file, guesses=guesses)
         except FetchError as error:
             problems[rel] = str(error)
             LOGGER.warning('%s: %s: %s', template, rel, error)
             continue
+        if downloads is not None:
+            downloads[rel] = local
         store.put(template, rel, local, key)
         published[rel] = key
     stale = sorted(set(delete) | {rel for rel in current if rel in problems})
@@ -165,47 +184,37 @@ def _deployed_manifest(site_url: str) -> dict | None:
 
 
 def _rules_section(validation: dict | None) -> list[str]:
-    """The comment's report of the TemplateFlow rules (``tfmgr validate --mode strict``)."""
+    """The comment's report of the TemplateFlow rules: a mark, and a link to the full report.
+
+    ``validation`` is the preview's record (``validation.record``); the full list of
+    issues is in the summary of the run that validated it (``report_url``).
+    """
     lines = ['', '#### TemplateFlow rules', '']
-    if validation is None:
+    status = (validation or {}).get('status')
+    if status not in ('pass', 'fail'):
         return [*lines, 'The rules could not be checked (see the run log).']
-    counts = validation['summary']
-    errors, warnings = counts.get('error', 0), counts.get('warning', 0)
-    status = (
-        f'**{errors} error{"s" if errors != 1 else ""}**, which the intake refuses'
-        if errors
-        else 'No errors'
+    url = validation.get('report_url')
+    link = f' ([full report]({url}))' if isinstance(url, str) and REPORT_URL.fullmatch(url) else ''
+    errors, warnings = validation.get('errors') or 0, validation.get('warnings') or 0
+    counted = f'{warnings} warning{"s" if warnings != 1 else ""}'
+    if status == 'pass':
+        lines.append(f':white_check_mark: **Validation passed**: no errors, {counted}{link}.')
+    else:
+        counted = f'{errors} error{"s" if errors != 1 else ""}, {counted}'
+        lines.append(f':x: **{counted}**, which the intake refuses{link}.')
+    level = 'with' if validation.get('level') == 'content' else 'without'
+    skipped = validation.get('not_checked') or 0
+    images = (
+        f'; {skipped} image{"s" if skipped != 1 else ""} not checked (the report says why)'
+        if skipped
+        else ''
     )
-    lines.append(
-        f'{status}; {warnings} warning{"s" if warnings != 1 else ""} '
-        f'(rule set {_code(validation["ruleset"])}, {validation["mode"]} mode, without '
-        f'the image data). [What each rule means]({RULES_DOCS}).'
+    how = (
+        f'Rule set {_code(validation.get("ruleset") or "?")}, '
+        f'{validation.get("mode") or "strict"} mode, {level} the image data{images}. '
+        f'[What each rule means]({RULES_DOCS}).'
     )
-    issues = [
-        i
-        for i in validation['issues']
-        if re.fullmatch(r'TF[0-9]{3}', i.get('code', ''))
-        and re.fullmatch(r'[a-z0-9-]+', i.get('slug', ''))
-        and i.get('severity') in ('error', 'warning')
-    ]
-    if not issues:
-        return lines
-    rules: dict[tuple[str, str, str], int] = {}
-    for i in issues:
-        rule = (i['severity'], i['code'], i['slug'])
-        rules[rule] = rules.get(rule, 0) + 1
-    lines += ['', '| Rule | Severity | Files |', '|---|---|---|']
-    for (severity, code, slug), n in sorted(rules.items()):
-        lines.append(f'| [{code}]({RULES_DOCS}#{code.lower()}) {slug} | {severity} | {n} |')
-    lines += ['', '<details><summary>Issues</summary>', '']
-    for i in issues[:MAX_LISTED]:
-        hint = f' Suggested: {_code(i["suggestion"])}' if i.get('suggestion') else ''
-        where = _code(i.get('path') or i.get('template') or '')
-        lines.append(f'- {i["code"]} {where}: {_code(i.get("message", ""))}{hint}')
-    if len(issues) > MAX_LISTED:
-        lines.append(f'- and {len(issues) - MAX_LISTED} more')
-    lines += ['', '</details>']
-    return lines
+    return [*lines, '', how]
 
 
 def _comment(
@@ -465,7 +474,67 @@ def _change(ident: dict, old: dict | None, now: datetime) -> tuple[bool, str]:
     missing = old.get('missing')
     if isinstance(missing, int) and missing > 0:
         return True, f'retry {missing} files that could not be downloaded'
+    if not isinstance(old.get('validation'), dict):
+        return True, 'validate (no report yet)'
+    if _stale(old['validation'], now):
+        return True, f'validate again (report older than {REPORT_MAX_AGE.days} days)'
     return False, 'unchanged'
+
+
+def _stale(validation: dict | None, now: datetime) -> bool:
+    """Whether a preview's report is older than ``REPORT_MAX_AGE`` (or undated)."""
+    when = _parse_stamp((validation or {}).get('validated'))
+    return when is None or now - when > REPORT_MAX_AGE
+
+
+def _reusable(old: dict | None, ident: dict, downloaded: bool, now: datetime) -> dict | None:
+    """The previous validation of a preview, if it still holds (else None).
+
+    It holds when nothing it checked changed: the same dataset and pull request, no new
+    downloads, the same validator and collector, and a report that has not expired.
+    """
+    validation = (old or {}).get('validation')
+    if (
+        (old or {}).get('status') != 'ok'
+        or not isinstance(validation, dict)
+        or downloaded
+        or not _same_identity(old, ident)
+        or validation.get('validator') != validator_version()
+        or validation.get('collector') != __version__
+        or _stale(validation, now)
+    ):
+        return None
+    return validation
+
+
+def _content(
+    sub: Submission,
+    dest: Path,
+    store: Store,
+    work: Path,
+    files: list[str],
+    downloads: dict[str, Path],
+    problems: dict[str, str],
+) -> tuple[dict[str, Path], dict[str, str]]:
+    """Verified content of the images, for the content checks, and why others have none.
+
+    The images downloaded by this run, and those published by earlier runs, read back
+    from the store and checked against their annex key again.
+    """
+    annexed = annexed_files(dest, sub.template)
+    content = {rel: path for rel, path in downloads.items() if is_image(rel)}
+    unavailable = dict(problems)
+    folder = work / 'downloads' / sub.template
+    for rel in files:
+        if rel in content or rel not in annexed or not is_image(rel):
+            continue
+        local = folder / rel
+        if store.copy_to(sub.template, rel, local) and verify(local, annexed[rel]):
+            content[rel] = local
+        else:
+            local.unlink(missing_ok=True)
+            unavailable[rel] = 'its published copy could not be read back and verified'
+    return content, unavailable
 
 
 def plan_summary(
@@ -555,11 +624,18 @@ def build(
     max_file: int = MAX_FILE,
     max_template: int = MAX_TEMPLATE,
     approved: dict | None = None,
+    report_url: str | None = None,
 ) -> dict:
-    """Build the site into ``site``. Returns ``{'changed': bool, 'comments': [...]}``.
+    """Build the site into ``site``. Returns ``{'changed', 'comments', 'report'}``.
 
     With ``approved`` (the manifest of the plan a reviewer approved), the build refuses to
     run if the submissions changed since: nothing is uploaded that was not reviewed.
+
+    Each submission is validated at the content level, on its downloads verified against
+    their annex keys. ``report`` is the full report (Markdown, one section per template
+    validated by this run) for the summary of the run at ``report_url``, which each
+    preview links. A preview whose dataset did not change keeps its validation, and its
+    link to an earlier run, until that report is ``REPORT_MAX_AGE`` old.
 
     A submission that cannot be built (its dataset cannot be found or cloned, or its data
     cannot be published) keeps its published data and its previous record, marked
@@ -579,7 +655,7 @@ def build(
         )
     if not current['changed']:
         LOGGER.warning('Nothing changed since the deployed site')
-        return {'changed': False, 'comments': []}
+        return {'changed': False, 'comments': [], 'report': ''}
 
     now = _now()
     before = _records(current['deployed'])
@@ -592,6 +668,7 @@ def build(
     records: dict[str, dict] = dict(current['held'])
     failed: list[tuple[Submission, dict]] = []
     comments = []
+    sections = []
     for sub in subs:
         if sub.duplicate_of:
             comments.append(
@@ -611,7 +688,7 @@ def build(
         dest = clones / sub.template
         problems: dict[str, str] = {}
         files: list[str] = []
-        validation = None
+        downloads: dict[str, Path] = {}
         try:
             if sub.problem:
                 raise _NotFound(sub.problem)
@@ -619,8 +696,15 @@ def build(
             if commit != sub.commit:
                 LOGGER.warning('%s moved to %s while building', sub.template, commit)
                 sub.commit = commit
-            files, problems = publish_template(sub, dest, store, work, max_file, max_template)
-            validation = validate(dest)
+            files, problems = publish_template(
+                sub, dest, store, work, max_file, max_template, downloads
+            )
+            checked = _reusable(old, _identity(sub), bool(downloads), now)
+            if checked is None:
+                content, unavailable = _content(sub, dest, store, work, files, downloads, problems)
+                result = validate(dest, content, unavailable)
+                checked = validation_record(result, report_url, _stamp(now), __version__)
+                sections.append(report(sub.template, result, _heading(sub)))
         except Exception as error:
             if not isinstance(error, _NotFound):
                 LOGGER.exception('%s: could not be previewed', sub.template)
@@ -632,6 +716,9 @@ def build(
             body = _comment(sub, [], {}, site_url, failure=record)
             comments.append({'pr': sub.pr, 'body': body, 'online': None})
             continue
+        finally:
+            # Verified downloads are kept only while the template is validated
+            shutil.rmtree(work / 'downloads' / sub.template, ignore_errors=True)
         available[sub.template] = files
         review[sub.template] = {
             'pr': sub.pr,
@@ -641,21 +728,24 @@ def build(
             'repo': sub.repo or None,
             'commit': sub.commit,
             'problems': problems,
-            'validation': (
-                {k: validation[k] for k in ('ruleset', 'mode', 'summary')} if validation else None
-            ),
+            'validation': {k: checked.get(k) for k in GALLERY_VALIDATION},
         }
         missing = sum(1 for why in problems.values() if why != NOT_NEEDED)
         # Every submission's comments: posting them changes only what differs on the PR
         comments.append(
             {
                 'pr': sub.pr,
-                'body': _comment(sub, files, problems, site_url, validation),
+                'body': _comment(sub, files, problems, site_url, checked),
                 'online': _online(sub, files, missing, site_url),
             }
         )
         # Files that could not be downloaded are retried by the next runs
-        records[sub.template] = {**_identity(sub), 'missing': missing, 'status': 'ok'}
+        records[sub.template] = {
+            **_identity(sub),
+            'missing': missing,
+            'status': 'ok',
+            'validation': checked,
+        }
 
     # Previews of pull requests that GitHub says are closed (or merged)
     for template in current['closed']:
@@ -683,7 +773,17 @@ def build(
     mkdocs_build(config)
     deployed = {**manifest, 'templates': dict(sorted(records.items()))}
     (site / 'manifest.json').write_text(json.dumps(deployed, indent=1, sort_keys=True) + '\n')
-    return {'changed': True, 'comments': comments}
+    return {
+        'changed': True,
+        'comments': comments,
+        'report': summary_page(sections) if sections else '',
+    }
+
+
+def _heading(sub: Submission) -> str:
+    """The title of a template's section of the run summary (validated names only)."""
+    source = f'{sub.user}/{sub.template}@{(sub.commit or "")[:7]}'
+    return f'{sub.template}: [pull request #{sub.pr}]({sub.pr_url}), `{source}`'
 
 
 class _NotFound(Exception):

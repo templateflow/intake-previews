@@ -16,5 +16,6 @@ its images, atlases, metadata and license in the browser.
 
 <!-- tfgallery:mosaic -->
 
-Each preview is rebuilt when its dataset changes. To propose a template, see
+Each preview is rebuilt when its dataset changes. It shows whether the template follows the
+TemplateFlow rules, and links the full validation report. To propose a template, see
 [submitting a new template](https://www.templateflow.org/contributing/submission/).
