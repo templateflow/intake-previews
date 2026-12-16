@@ -28,6 +28,12 @@ def main(argv: list[str] | None = None) -> int:
     build.add_argument('--force', action='store_true', help='rebuild even if nothing changed')
     build.add_argument('--comments', type=Path, help='write the PR comments to post here')
     build.add_argument(
+        '--report',
+        type=Path,
+        help='write the validation report here (in GitHub Actions, it also goes to the '
+        'summary of the run, which each preview links)',
+    )
+    build.add_argument(
         '--approved',
         type=Path,
         help='manifest of the approved plan: refuse to build anything else',
@@ -71,6 +77,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from .build import build as run_build
     from .publish import DirStore, S3Store
+    from .validation import run_url
 
     if opts.bucket:
         store = S3Store(opts.bucket)
@@ -89,10 +96,13 @@ def main(argv: list[str] | None = None) -> int:
         force=opts.force,
         site_url=opts.site_url,
         approved=approved,
+        report_url=run_url(),
     )
     if opts.comments:
         opts.comments.write_text(json.dumps(result['comments'], indent=1) + '\n')
-    _github_outputs(result['changed'])
+    if opts.report:
+        opts.report.write_text(result['report'] + '\n')
+    _github_outputs(result['changed'], result['report'] or None)
     print(f'Changed: {result["changed"]}; {len(result["comments"])} comment(s) to post')
     return 0
 

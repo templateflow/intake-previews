@@ -3,6 +3,7 @@
 import hashlib
 import os
 import subprocess
+from datetime import UTC, datetime
 
 import pytest
 
@@ -15,6 +16,13 @@ CONTENT = b'\x1f\x8b fake nifti' * 50
 MD5 = hashlib.md5(CONTENT).hexdigest()  # noqa: S324
 KEY = f'MD5E-s{len(CONTENT)}--{MD5}.nii.gz'
 NOURL_KEY = 'MD5E-s10--0123456789abcdef0123456789abcdef.nii.gz'
+NOW = datetime(2026, 12, 16, 5, 23, tzinfo=UTC)
+FRESH = '2026-12-01T05:23:00Z'
+
+
+@pytest.fixture(autouse=True)
+def _clock(monkeypatch):
+    monkeypatch.setattr(build, '_now', lambda: NOW)
 
 
 def _git(*args, cwd):
@@ -165,62 +173,82 @@ def test_comments_cannot_mention_or_inject():
     assert '**https://site/templates/Sub/**' in body
 
 
-def test_rules_in_comments_cannot_mention_or_inject():
-    sub = Submission('tpl-Sub', 7, 'u', 't', 'a', 'someone', 'r', 'main', 'c' * 40)
-    validation = {
+REPORT = 'https://github.com/templateflow/intake-previews/actions/runs/42'
+
+
+def _checked(**fields):
+    base = {
+        'status': 'fail',
+        'errors': 2,
+        'warnings': 1,
+        'report_url': REPORT,
         'ruleset': '2.0.0',
         'mode': 'strict',
-        'summary': {'error': 2, 'warning': 1, 'info': 0},
-        'issues': [
-            {
-                'code': 'TF504',
-                'slug': 'missing-license-file',
-                'severity': 'error',
-                'path': 'LICENSE',
-                'message': 'Missing.',
-            },
-            {
-                'code': 'TF103',
-                'slug': 'entity-order',
-                'severity': 'error',
-                'path': 'tpl-Sub_`x`_@evil.nii.gz',
-                'message': '<img src=x> @evil\nnext line',
-                'suggestion': '[link](https://evil.example)',
-            },
-            {
-                'code': '[TF999](https://evil.example)',
-                'slug': 'x',
-                'severity': 'warning',
-                'message': 'dropped',
-            },
-        ],
+        'level': 'content',
+        'not_checked': 0,
     }
-    body = _comment(sub, ['a'], {}, 'https://site', validation)
-    assert '**2 errors**, which the intake refuses; 1 warning' in body
-    assert '| [TF504](https://www.templateflow.org/contributing/validation/#tf504) ' in body
-    assert "- TF103 `tpl-Sub_'x'_@evil.nii.gz`: `<img src=x> @evil next line`" in body
-    assert 'Suggested: `[link](https://evil.example)`' in body
-    assert 'dropped' not in body
-    assert 'TF999' not in body
+    return {**base, **fields}
 
-    passed = {**validation, 'summary': {'error': 0, 'warning': 0, 'info': 3}, 'issues': []}
-    body = _comment(sub, ['a'], {}, 'https://site', passed)
-    assert 'No errors; 0 warnings' in body
+
+def test_rules_in_comments_are_a_mark_and_a_link():
+    sub = Submission('tpl-Sub', 7, 'u', 't', 'a', 'someone', 'r', 'main', 'c' * 40)
+    body = _comment(sub, ['a'], {}, 'https://site', _checked())
+    assert f':x: **2 errors, 1 warning**, which the intake refuses ([full report]({REPORT})).' in (
+        body
+    )
+    assert 'Rule set `2.0.0`, strict mode, with the image data.' in body
+    assert '[What each rule means](https://www.templateflow.org/contributing/validation/)' in body
+    # No list of issues: they are in the report
     assert '<details>' not in body
+
+    body = _comment(sub, ['a'], {}, 'https://site', _checked(status='pass', errors=0))
+    passed = ':white_check_mark: **Validation passed**: no errors, 1 warning'
+    assert f'{passed} ([full report]({REPORT})).' in body
+    body = _comment(sub, ['a'], {}, 'https://site', _checked(not_checked=3))
+    assert '3 images not checked (the report says why)' in body
+    for status in ('not-run', None):
+        body = _comment(sub, ['a'], {}, 'https://site', _checked(status=status))
+        assert 'could not be checked' in body
+        assert 'full report' not in body
     assert 'could not be checked' in _comment(sub, ['a'], {}, 'https://site', None)
+
+
+@pytest.mark.parametrize(
+    'url',
+    [
+        'javascript:alert(1)',
+        'https://github.com/evil/intake-previews/actions/runs/1',
+        f'{REPORT})[x](https://evil.example',
+        f'{REPORT}\n@evil',
+        None,
+    ],
+)
+def test_comment_links_only_run_reports(url):
+    sub = Submission('tpl-Sub', 7, 'u', 't', 'a', 'someone', 'r', 'main', 'c' * 40)
+    body = _comment(sub, ['a'], {}, 'https://site', _checked(report_url=url))
+    assert 'full report' not in body
+    assert 'evil' not in body
+    assert ':x: **2 errors, 1 warning**, which the intake refuses.' in body
+    body = _comment(sub, ['a'], {}, 'https://site', _checked(ruleset='`x` @evil\n# h'))
+    assert "Rule set `'x' @evil # h`" in body
 
 
 def test_validate_reads_neither_data_nor_links(dataset):
     from intake.validation import validate
 
     result = validate(dataset)
-    assert result['mode'] == 'strict'
-    codes = {i['code'] for i in result['issues']}
+    assert (result['mode'], result['level']) == ('strict', 'content')
+    codes = {i.code for i in result['issues']}
     # No LICENSE, no README.md; template_description.json misses required fields
     assert {'TF504', 'TF340', 'TF301'} <= codes
     assert result['summary']['error'] > 0
     # tpl-Sub_PD.json links to /etc/passwd: never read
     assert not any('root:' in str(i) for i in result['issues'])
+    # Images without verified content are not opened, and the report says why
+    assert result['not_checked'] == {
+        'tpl-Sub_T1w.nii.gz': 'its content was not downloaded',
+        'tpl-Sub_T2w.nii.gz': 'its content was not downloaded',
+    }
 
 
 def test_plan_summary_and_approval(monkeypatch, tmp_path):
@@ -265,7 +293,9 @@ def test_plan_summary_and_approval(monkeypatch, tmp_path):
     assert not (tmp_path / 'store' / 'tpl-Sub').exists()
 
     # Nothing changed: nothing to approve
-    deployed['templates'] = {'tpl-Sub': {'pr': 7, 'commit': 'c' * 40}}
+    deployed['templates'] = {
+        'tpl-Sub': {'pr': 7, 'commit': 'c' * 40, 'validation': {'validated': FRESH}}
+    }
     result = build.plan('https://site')
     assert not result['changed']
     assert 'nothing to upload' in result['summary']
@@ -297,7 +327,7 @@ def test_plan_retries_incomplete_previews_and_follows_the_annex_branch(monkeypat
         'gallery': build.tfgallery.__version__,
         'validator': build.validator_version(),
     }
-    same = {'pr': 7, 'commit': 'c' * 40, 'annex': 'a' * 40}
+    same = {'pr': 7, 'commit': 'c' * 40, 'annex': 'a' * 40, 'validation': {'validated': FRESH}}
 
     # Complete and unchanged: nothing to do
     deployed = {**versions, 'templates': {'tpl-Sub': {**same, 'missing': 0}}}
@@ -315,3 +345,35 @@ def test_plan_retries_incomplete_previews_and_follows_the_annex_branch(monkeypat
     result = build.plan('https://site')
     assert result['changed']
     assert 'data locations updated (git-annex branch)' in result['summary']
+
+
+def test_plan_validates_again_before_the_report_expires(monkeypatch):
+    sub = Submission(
+        'tpl-Sub',
+        7,
+        'https://github.com/templateflow/templateflow/pull/7',
+        't',
+        'a',
+        'someone',
+        'https://github.com/someone/tpl-Sub',
+        'main',
+        'c' * 40,
+    )
+    monkeypatch.setattr(build, 'open_submissions', lambda: [sub])
+    monkeypatch.setattr(build, 'pr_state', lambda pr: 'open')
+    record = {'pr': 7, 'commit': 'c' * 40, 'annex': None, 'missing': 0, 'status': 'ok'}
+    deployed = {
+        'collector': build.__version__,
+        'gallery': build.tfgallery.__version__,
+        'validator': build.validator_version(),
+        'templates': {'tpl-Sub': {**record, 'validation': {'validated': '2026-09-28T05:23:00Z'}}},
+    }
+    monkeypatch.setattr(build, '_deployed_manifest', lambda url: deployed)
+    assert not build.plan('https://site')['changed']  # 79 days old
+    deployed['templates']['tpl-Sub']['validation']['validated'] = '2026-09-26T05:23:00Z'
+    result = build.plan('https://site')
+    assert result['changed']
+    assert 'validate again (report older than 80 days)' in result['summary']
+    # Records written before reports existed are validated
+    deployed['templates']['tpl-Sub'] = record
+    assert 'validate (no report yet)' in build.plan('https://site')['summary']
