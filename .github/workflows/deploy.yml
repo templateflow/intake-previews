@@ -9,6 +9,9 @@
 # Data go to the previews S3 bucket; the site (HTML, JSON, thumbnails) is deployed as a
 # Pages artifact, so nothing is committed and the repository does not grow.
 #
+# The `publish` job validates the submissions (content level, on verified downloads) and
+# writes the full report to its summary: each preview links this run's page.
+#
 # Comments on the intake pull requests go through the GitHub App, when PREVIEW_COMMENTS is
 # 'true': the `notice` job tells new pull requests where and when their preview comes, and
 # the `comment` job updates each preview comment and announces each new version online.

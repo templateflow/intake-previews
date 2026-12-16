@@ -8,17 +8,19 @@ A template is proposed with a pull request on
 `tpl-intake` branch, that adds `tpl-<ID>.toml`, naming the contributor's DataLad dataset
 (`github.com/<user>/tpl-<ID>`). For every open proposal, this repository's workflow:
 
-1. clones the dataset with git (without its annexed content), and checks it against the
-   TemplateFlow rules with `tfmgr validate --mode strict`
-   ([python-manager](https://github.com/templateflow/python-manager)), the check the
-   intake applies (names, layout, metadata, tables, licenses and atlases; not the images);
+1. clones the dataset with git (without its annexed content);
 2. finds where each annexed file can be downloaded: the GIN repository the dataset records
    as its data source (as `tfmgr add` does), the URLs registered in the dataset
    (`git annex registerurl`, `addurl`, `datalad addurls`), or the OSF node of a legacy
    submission;
 3. downloads the files the viewer needs, checks each against its annex key (size and
    checksum), and publishes them to the previews S3 bucket;
-4. builds the site with the [TemplateFlow gallery](https://github.com/templateflow/gallery)
+4. checks the template against the TemplateFlow rules with
+   `tfmgr validate --mode strict --level content`
+   ([python-manager](https://github.com/templateflow/python-manager)), the check the intake
+   applies (names, layout, metadata, tables, licenses, atlases and image content), and
+   writes the full report to the summary of the workflow run (see below);
+5. builds the site with the [TemplateFlow gallery](https://github.com/templateflow/gallery)
    (the same profile pages as <https://www.templateflow.org/templates/>) and deploys it to
    GitHub Pages.
 
@@ -30,6 +32,28 @@ since the deployed site (`manifest.json`).
 One pull request per template is previewed: the earliest. A later pull request proposing
 the same template is listed on the home page ("Proposed more than once"), and its comment
 says so, until one of the two is closed.
+
+### Validation reports
+
+Images are opened only from downloads verified against their annex key: those of the run,
+and those published by earlier runs, read back from the bucket and verified again. They are
+deleted once the template is validated. Images that could not be downloaded, and those whose
+header declares more than 2 GB of voxel data, are not checked; the report lists them, with
+the reason.
+
+The full report (every error and warning, what each rule checks and how to fix it, and the
+images not checked) goes to the summary of the run that validated the template, in this
+repository's Actions tab: one section per template validated by that run, the longest
+ones cut so that the summary stays under 900 KiB. Each preview keeps its status (`pass`,
+`fail` or `not-run`), its counts of errors and warnings, and the URL of that run. The
+preview page shows a green tick ("Validation passed") or a red cross with the counts,
+linking to the report (gallery 0.7.0 and later; earlier versions show the counts), and the
+preview comment on the pull request shows the same mark and link.
+
+A preview keeps its validation until its pull request or dataset changes, new files are
+downloaded, or the validator or the collector is updated. Run summaries expire with the
+run (after 90 days, the repository's retention), so the daily run validates again any
+preview whose report is older than 80 days.
 
 ### When a preview cannot be built
 
@@ -51,7 +75,8 @@ When `PREVIEW_COMMENTS` is `true`, the GitHub App comments on each intake pull r
 1. **a notice**, the first time a run sees it: where its preview will be published, and
    that previews are built once a day and go online after a maintainer approves the upload;
 2. **the preview comment**, once its preview is built, then edited in place: the link, the
-   files missing from the preview, and what the rules report;
+   files missing from the preview, and the validation mark (passed, or the counts of errors
+   and warnings) linking to the full report;
 3. **a short comment each time a new version of the preview goes online** (a new dataset
    commit, or files that could not be downloaded before), since an edited comment notifies
    nobody.
@@ -70,7 +95,8 @@ Submissions are untrusted.
   runs with hooks, local transports, submodules and LFS disabled.
 - **Symlinks are never followed:** annexed files are recognized by their link text, and
   text is read from regular files only, so a submission cannot get files from the build
-  machine published.
+  machine published. Images are validated from verified downloads only, and those whose
+  header declares more than 2 GB of voxel data are not opened.
 - **Downloads are restricted:** https only, to public addresses (each host is resolved
   and checked, and the connection pinned to the checked address, including through
   redirects). Every file must match the size and checksum in its annex key. Per-file
@@ -130,8 +156,12 @@ Publish to a local folder instead of S3, then serve both folders:
 ```bash
 uv sync
 GH_TOKEN=$(gh auth token) uv run python -m intake -v build out/site --work out/work \
-    --data-dir out/data --data-base-url http://127.0.0.1:8000/data --force
+    --data-dir out/data --data-base-url http://127.0.0.1:8000/data --force \
+    --report out/report.md
 python3 -m http.server -d out 8000   # http://127.0.0.1:8000/site/
 ```
 
-Tests: `uv run pytest`.
+`out/report.md` is the validation report (outside GitHub Actions, previews link no report).
+
+Tests: `uv run pytest` (`tests/test_build.py` runs `build()` end to end on a small dataset
+made by `tests/fixtures.py`, with the network faked).
