@@ -323,10 +323,15 @@ def test_validation_report_mark_and_link(world):
         f'**Validation passed**: no errors, 0 warnings ([full report]({RUN.format(1)}))'
         in (comment['body'])
     )
-    # The gallery gets the mark and the link (earlier galleries read the counts)
+    # The gallery gets the mark and the link, and the profile page shows them
     index = json.loads((world.work / 'project' / 'gallery-data' / 'templates.json').read_text())
     (record,) = index['templates']
-    assert record['review']['validation']['summary'] == {'error': 0, 'warning': 0, 'info': 0}
+    validation = record['review']['validation']
+    assert validation['summary'] == {'error': 0, 'warning': 0, 'info': 0}
+    assert (validation['status'], validation['report_url']) == ('pass', RUN.format(1))
+    page = (world.site / 'templates' / 'Fixture' / 'index.html').read_text()
+    assert 'Validation passed' in page
+    assert f'<a href="{RUN.format(1)}" rel="noopener">Full report</a>' in page
     # Verified downloads are deleted once the template is validated
     assert not (world.work / 'downloads' / TEMPLATE).exists()
 
