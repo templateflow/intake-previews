@@ -8,7 +8,7 @@ requires-python = ">=3.13"
 dependencies = [
   "boto3>=1.35",
   "mkdocs-material>=9.5",
-  "templateflow-gallery[render] @ git+https://github.com/templateflow/gallery@v0.6.1",
+  "templateflow-gallery[render] @ git+https://github.com/templateflow/gallery@v0.7.0",
   "tfmanager @ git+https://github.com/templateflow/python-manager.git@26.0.0",
 ]
 

@@ -80,6 +80,25 @@ def key_checksum(key: str) -> tuple[str, str, int | None] | None:
     return algo, digest, int(match['size']) if match['size'] else None
 
 
+def verify(path: Path, key: str) -> bool:
+    """Whether the regular file at ``path`` has the size and checksum of annex ``key``."""
+    checksum = key_checksum(key)
+    if checksum is None:
+        return False
+    algo, digest, size = checksum
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    except OSError:
+        return False
+    hasher = hashlib.new(algo)
+    received = 0
+    with os.fdopen(fd, 'rb') as handle:
+        while chunk := handle.read(1 << 20):
+            received += len(chunk)
+            hasher.update(chunk)
+    return (size is None or received == size) and hasher.hexdigest() == digest
+
+
 def _public(address: str) -> bool:
     ip = ipaddress.ip_address(address.split('%', 1)[0])
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
